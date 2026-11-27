@@ -108,6 +108,7 @@ import com.github.auties00.smalt.video.vp8.Vp8EncoderOptions;
 import com.github.auties00.smalt.video.vp8.Vp8EncoderSpeed;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -766,7 +767,8 @@ final class ImageWorkloads {
 
     /**
      * Returns a workload that decodes an opaque 1024x768 picture and a 512x512 picture with alpha,
-     * both written with every row filter type, and the opaque picture as Smalt's encoder writes it.
+     * both written with every row filter type, and the opaque picture as Smalt's encoder writes it,
+     * into a picture and, from direct buffers, into a direct buffer.
      *
      * @param count the decodes of the three files per round
      * @return the workload
@@ -776,10 +778,16 @@ final class ImageWorkloads {
         var files = List.of(SyntheticImages.cycledFilterPng(opaque),
                 SyntheticImages.cycledFilterPng(SyntheticImages.rgba(SyntheticVideo.natural(512, 512, 1).getFirst(), true)),
                 PngEncoder.encode(opaque, PngEncoderOptions.defaults()));
+        var sources = files.stream().map(file -> ByteBuffer.allocateDirect(file.length).put(file).flip()).toList();
+        var target = MemorySegment.ofBuffer(ByteBuffer.allocateDirect(4 * opaque.width() * opaque.height()));
         return TrainingWorkload.of("png-decode", () -> {
             for (var i = 0; i < count; i++) {
                 for (var file : files) {
                     Blackhole.consume(PngDecoder.decode(MediaSource.of(file), ImageDecoderOptions.defaults()).picture().width());
+                }
+                for (var source : sources) {
+                    var pixels = PngDecoder.decodeInto(MediaSource.of(source.duplicate()), (width, height) -> target);
+                    Blackhole.consume(pixels.width());
                 }
             }
         });
@@ -920,8 +928,8 @@ final class ImageWorkloads {
 
     /**
      * Returns a workload that encodes 256x256 pictures with alpha as JPEG XL: lossless at the fast, the
-     * fixed-tree and the learned-tree efforts, lossy at two distances and efforts, and a JPEG file
-     * recompressed losslessly.
+     * fixed-tree and the learned-tree efforts, lossy at two distances and efforts, their pixels from a direct
+     * buffer losslessly at the fast effort, and a JPEG file recompressed losslessly.
      *
      * @return the workload
      */
@@ -933,6 +941,8 @@ final class ImageWorkloads {
                 JxlEncoderOptions.lossless(),
                 JxlEncoderOptions.ofDistance(1.0f).toBuilder().effort(4).build(),
                 JxlEncoderOptions.ofDistance(2.5f));
+        var memory = frames.stream().map(frame -> MemorySegment.ofBuffer(ByteBuffer.allocateDirect(
+                frame.pixels().length).put(frame.pixels()).flip())).toList();
         var jpeg = JpegEncoder.encode(SyntheticVideo.natural(512, 384, 1).getFirst(), JpegEncoderOptions.defaults());
         return TrainingWorkload.of("jxl-encode", () -> {
             for (var frame : frames) {
@@ -940,13 +950,17 @@ final class ImageWorkloads {
                     Blackhole.consume(JxlEncoder.encode(frame, mode).length);
                 }
             }
+            for (var pixels : memory) {
+                Blackhole.consume(JxlEncoder.encode(pixels, 256, 256, true, modes.getFirst()).length);
+            }
             Blackhole.consume(JxlEncoder.recompressJpeg(MediaSource.of(jpeg)).length);
         });
     }
 
     /**
      * Returns a workload that decodes the encoder's own JPEG XL output: lossless and lossy still images
-     * with alpha, every frame of an animation, and the JPEG file a recompressed JPEG rebuilds.
+     * with alpha, into pictures and, from direct buffers, into a direct buffer, every frame of an animation, and the
+     * JPEG file a recompressed JPEG rebuilds.
      *
      * @return the workload
      */
@@ -964,9 +978,15 @@ final class ImageWorkloads {
         var animation = encoder.finish();
         var jpeg = JpegEncoder.encode(SyntheticVideo.natural(512, 384, 1).getFirst(), JpegEncoderOptions.defaults());
         var recompressed = JxlEncoder.recompressJpeg(MediaSource.of(jpeg));
+        var sources = images.stream().map(image -> ByteBuffer.allocateDirect(image.length).put(image).flip()).toList();
+        var target = MemorySegment.ofBuffer(ByteBuffer.allocateDirect(4 * 256 * 256));
         return TrainingWorkload.of("jxl-decode", () -> {
             for (var image : images) {
                 Blackhole.consume(JxlDecoder.decode(MediaSource.of(image), ImageDecoderOptions.defaults()).hashCode());
+            }
+            for (var source : sources) {
+                var pixels = JxlDecoder.decodeInto(MediaSource.of(source.duplicate()), (width, height) -> target);
+                Blackhole.consume(pixels.width());
             }
             try (var reader = JxlDecoder.openAnimation(MediaSource.of(animation), ImageDecoderOptions.defaults())) {
                 for (var frame = reader.read(); frame != null; frame = reader.read()) {

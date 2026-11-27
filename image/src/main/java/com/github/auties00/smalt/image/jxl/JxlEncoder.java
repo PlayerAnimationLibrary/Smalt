@@ -7,14 +7,15 @@ import com.github.auties00.smalt.image.ColorPrimaries;
 import com.github.auties00.smalt.image.Picture;
 import com.github.auties00.smalt.image.TransferCharacteristics;
 import com.github.auties00.smalt.image.color.ColorProfile;
+import com.github.auties00.smalt.image.jxl.internal.encode.BitWriterChain;
 import com.github.auties00.smalt.image.jxl.internal.encode.CodestreamWriter;
 import com.github.auties00.smalt.image.jxl.internal.encode.HeaderWriter;
 import com.github.auties00.smalt.image.jxl.internal.encode.JpegRecompressor;
-import com.github.auties00.smalt.image.jxl.internal.encode.JxlBitWriter;
 import com.github.auties00.smalt.image.jxl.internal.encode.JxlImageEncoder;
 import com.github.auties00.smalt.image.jxl.internal.encode.PictureSource;
 import com.github.auties00.smalt.image.jxl.internal.header.ColorEncoding;
 import com.github.auties00.smalt.image.jxl.internal.header.ImageHeader;
+import com.github.auties00.smalt.internal.io.SharedSegments;
 import com.github.auties00.smalt.internal.io.SourceBytes;
 import com.github.auties00.smalt.internal.limits.Guards;
 import com.github.auties00.smalt.internal.task.ParallelBands;
@@ -22,7 +23,9 @@ import com.github.auties00.smalt.io.MediaSink;
 import com.github.auties00.smalt.io.MediaSource;
 import com.github.auties00.smalt.MediaLimits;
 
+import java.lang.foreign.MemorySegment;
 import java.util.Objects;
+import java.util.function.Function;
 
 /**
  * Encodes JPEG XL images (ISO/IEC 18181-1 and -2) and recompresses JPEG files losslessly into JPEG XL.
@@ -85,7 +88,7 @@ public final class JxlEncoder {
      */
     public static void encode(Picture picture, JxlEncoderOptions options, MediaSink sink) {
         Objects.requireNonNull(sink, "sink");
-        sink.write(encode(picture, options));
+        file(picture, options).writeTo(sink);
     }
 
     /**
@@ -99,15 +102,50 @@ public final class JxlEncoder {
      * @throws MediaException.LimitExceeded if a side exceeds 2^30 pixels or encoding runs out of memory
      */
     public static byte[] encode(Picture picture, JxlEncoderOptions options) {
-        Objects.requireNonNull(picture, "picture");
+        var file = file(picture, options);
+        return Guards.encoding("JPEG XL image", file::toByteArray);
+    }
+
+    /**
+     * Encodes 8-bit RGBA pixels held in memory.
+     *
+     * <p>The pixels are read from the start of the segment in the layout a
+     * {@link com.github.auties00.smalt.image.PixelTarget PixelTarget} receives them: packed 8-bit R, G, B, A samples
+     * in that order, with straight alpha, row after row without padding. The file is the one
+     * {@link #encode(Picture, JxlEncoderOptions)} returns for an
+     * {@link com.github.auties00.smalt.image.RgbaPicture RgbaPicture} of the same samples; without alpha, the A
+     * samples are not read.
+     *
+     * @apiNote Use this method for pixels a decoder wrote into memory through a {@code PixelTarget}: they are coded
+     * without being copied into a picture first.
+     * @param pixels the pixels, at least {@code 4 * width * height} bytes that the calling thread may access; read
+     * only before the call returns, and not kept
+     * @param width the image width in pixels, positive
+     * @param height the image height in pixels, positive
+     * @param hasAlpha whether the A samples are coded
+     * @param options the encoder settings
+     * @return the JPEG XL file
+     * @throws IllegalArgumentException if a side is not positive, the memory is shorter than four bytes per pixel or
+     * confined to another thread, or the color profile does not describe the channels
+     * @throws IllegalStateException if the memory's arena is closed
+     * @throws MediaException.LimitExceeded if a side exceeds 2^30 pixels, the pixels exceed the largest Java array,
+     * or encoding runs out of memory
+     */
+    public static byte[] encode(MemorySegment pixels, int width, int height, boolean hasAlpha,
+                                JxlEncoderOptions options) {
         Objects.requireNonNull(options, "options");
-        checkSize(picture.width(), picture.height());
-        try (var _ = ParallelBands.operation()) {
-            return Guards.encoding("JPEG XL image", () -> {
-                var codestream = codestream(picture, options);
-                return wrap(codestream, options, null);
-            });
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("image of " + width + "x" + height + " pixels");
         }
+        checkSize(width, height);
+        if (4L * width * height > Integer.MAX_VALUE - 16) {
+            throw new MediaException.LimitExceeded("JPEG XL image of " + width + "x" + height
+                    + " pixels exceeds the largest Java array");
+        }
+        SharedSegments.requirePixels(pixels, width, height);
+        var file = file(options, options.isLossless(), profile -> PictureSource.ofRgba(pixels, 4L * width, width,
+                height, hasAlpha, profile, options.orientation().exifCode(), true));
+        return Guards.encoding("JPEG XL image", file::toByteArray);
     }
 
     /**
@@ -187,26 +225,41 @@ public final class JxlEncoder {
         }
     }
 
-    /**
-     * Encodes the codestream of a still picture.
-     *
-     * @param picture the picture to encode
-     * @param options the settings
-     * @return the codestream
-     */
-    static byte[] codestream(Picture picture, JxlEncoderOptions options) {
+    private static BitWriterChain file(Picture picture, JxlEncoderOptions options) {
+        Objects.requireNonNull(picture, "picture");
+        Objects.requireNonNull(options, "options");
+        checkSize(picture.width(), picture.height());
         var lossless = isLossless(picture, options);
-        var source = source(picture, options, lossless, true);
-        var header = JxlImageEncoder.header(source, !lossless, null, toneOf(source.colorEncoding()));
-        var out = new JxlBitWriter(4096);
-        JxlImageEncoder.writeHeaders(out, source, header);
-        if (lossless) {
-            JxlImageEncoder.writeLosslessFrame(out, source, header, new HeaderWriter.Frame(), options.effort());
-        } else {
-            JxlImageEncoder.writeLossyFrame(out, coded(source, options, false), header, new HeaderWriter.Frame(),
-                    options.distance(), options.effort());
+        return file(options, lossless, profile -> PictureSource.of(picture, profile, options.orientation().exifCode(),
+                lossless, true));
+    }
+
+    /**
+     * Encodes the file of a still image.
+     *
+     * @param options the settings
+     * @param lossless whether the color channels are coded losslessly
+     * @param samples converts the image to a source in a color profile, {@code null} for sRGB
+     * @return the file
+     */
+    private static BitWriterChain file(JxlEncoderOptions options, boolean lossless,
+                                       Function<ColorProfile, JxlImageEncoder.Source> samples) {
+        try (var _ = ParallelBands.operation()) {
+            return Guards.encoding("JPEG XL image", () -> {
+                var source = source(options, samples);
+                var header = JxlImageEncoder.header(source, !lossless, null, toneOf(source.colorEncoding()));
+                var out = new BitWriterChain(4096);
+                JxlImageEncoder.writeHeaders(out, source, header);
+                if (lossless) {
+                    JxlImageEncoder.writeLosslessFrame(out, source, header, new HeaderWriter.Frame(),
+                            options.effort());
+                } else {
+                    JxlImageEncoder.writeLossyFrame(out, coded(source, options, false), header,
+                            new HeaderWriter.Frame(), options.distance(), options.effort());
+                }
+                return wrap(out, header, options);
+            });
         }
-        return out.toByteArray();
     }
 
     /**
@@ -233,10 +286,15 @@ public final class JxlEncoder {
      */
     static JxlImageEncoder.Source source(Picture picture, JxlEncoderOptions options, boolean lossless,
                                          boolean allowGray) {
+        return source(options, profile -> PictureSource.of(picture, profile, options.orientation().exifCode(),
+                lossless, allowGray));
+    }
+
+    private static JxlImageEncoder.Source source(JxlEncoderOptions options,
+                                                 Function<ColorProfile, JxlImageEncoder.Source> samples) {
         var profile = options.colorProfile().orElse(null);
         var hdr = profile != null ? hdrEncoding(profile) : null;
-        var source = PictureSource.of(picture, hdr != null ? null : profile, options.orientation().exifCode(),
-                lossless, allowGray);
+        var source = samples.apply(hdr != null ? null : profile);
         return hdr != null ? withEncoding(source, hdr) : source;
     }
 
@@ -259,21 +317,21 @@ public final class JxlEncoder {
     /**
      * Wraps a codestream in a container when the options, the metadata or its conformance level need one.
      *
-     * @param codestream the bare codestream
+     * @param codestream the bare codestream, never written to again
+     * @param header the image header of the codestream
      * @param options the settings
-     * @param jbrd the JPEG reconstruction box, or {@code null}
      * @return the file
      */
-    static byte[] wrap(byte[] codestream, JxlEncoderOptions options, byte[] jbrd) {
+    static BitWriterChain wrap(BitWriterChain codestream, ImageHeader header, JxlEncoderOptions options) {
         var exif = options.exif().orElse(null);
         var xmp = options.xmp().orElse(null);
         var iccSize = options.colorProfile().filter(p -> hdrEncoding(p) == null).map(p -> p.toByteArray().length)
                 .orElse(0);
-        var level = CodestreamWriter.level(codestream, iccSize);
-        if (exif == null && xmp == null && jbrd == null && level == 5 && !options.container()) {
+        var level = CodestreamWriter.level(header, iccSize);
+        if (exif == null && xmp == null && level == 5 && !options.container()) {
             return codestream;
         }
-        return CodestreamWriter.container(codestream, exif, xmp, level, null, jbrd);
+        return CodestreamWriter.container(codestream, exif, xmp, level, null, null);
     }
 
     static ImageHeader.ToneMapping toneOf(ColorEncoding encoding) {

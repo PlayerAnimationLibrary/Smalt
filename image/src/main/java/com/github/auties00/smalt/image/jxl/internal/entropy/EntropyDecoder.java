@@ -52,6 +52,11 @@ public final class EntropyDecoder {
     private static final int MAX_PREFIX_BITS = 15;
 
     /**
+     * The largest number of symbols of a prefix code.
+     */
+    private static final int MAX_PREFIX_ALPHABET = 1 << MAX_PREFIX_BITS;
+
+    /**
      * The longest code resolved by the first-level prefix table, in bits.
      */
     private static final int MAX_TOPLEVEL_BITS = 10;
@@ -359,7 +364,22 @@ public final class EntropyDecoder {
      * @throws MediaException.Malformed if the distributions are invalid
      */
     public static EntropyDecoder read(JxlBitReader br, int numDist) {
-        return read(br, numDist, true);
+        return read(br, numDist, MAX_PREFIX_ALPHABET);
+    }
+
+    /**
+     * Reads a decoder for a number of distribution contexts whose prefix codes, and those of its context map, have at
+     * most a number of symbols.
+     *
+     * @param br the bitstream
+     * @param numDist the number of contexts, positive
+     * @param alphabetLimit the largest number of symbols of a prefix code accepted, at most 32768
+     * @return the decoder
+     * @throws MediaException.Malformed if the distributions are invalid
+     * @throws MediaException.Unsupported if a prefix code has more symbols than {@code alphabetLimit}
+     */
+    public static EntropyDecoder read(JxlBitReader br, int numDist, int alphabetLimit) {
+        return read(br, numDist, true, alphabetLimit);
     }
 
     /**
@@ -368,10 +388,12 @@ public final class EntropyDecoder {
      * @param br the bitstream
      * @param numDist the number of contexts
      * @param allowLz77 whether the stream may enable LZ77
+     * @param alphabetLimit the largest number of symbols of a prefix code accepted
      * @return the decoder
      * @throws MediaException.Malformed if the distributions are invalid
+     * @throws MediaException.Unsupported if a prefix code has more symbols than {@code alphabetLimit}
      */
-    private static EntropyDecoder read(JxlBitReader br, int numDist, boolean allowLz77) {
+    private static EntropyDecoder read(JxlBitReader br, int numDist, boolean allowLz77, int alphabetLimit) {
         if (numDist <= 0) {
             throw new MediaException.Malformed("entropy stream without contexts");
         }
@@ -389,7 +411,7 @@ public final class EntropyDecoder {
             parts.lzLsbInToken = config[2];
             numDist++;
         }
-        var clusterInfo = readClusters(br, numDist);
+        var clusterInfo = readClusters(br, numDist, alphabetLimit);
         var numClusters = clusterInfo[0][0];
         parts.clusters = clusterInfo[1];
         parts.numClusters = numClusters;
@@ -414,8 +436,12 @@ public final class EntropyDecoder {
                 } else {
                     counts[i] = 1;
                 }
-                if (counts[i] > 1 << 15) {
+                if (counts[i] > MAX_PREFIX_ALPHABET) {
                     throw new MediaException.Malformed("prefix code alphabet too large");
+                }
+                if (counts[i] > alphabetLimit) {
+                    throw new MediaException.Unsupported("jpeg xl prefix code", "JPEG XL prefix code of " + counts[i]
+                            + " symbols, more than the " + alphabetLimit + " accepted");
                 }
             }
             parts.prefixTop = new int[numClusters][];
@@ -492,6 +518,21 @@ public final class EntropyDecoder {
      * @throws MediaException.Malformed if the clustering is invalid or leaves a cluster unused
      */
     public static int[][] readClusters(JxlBitReader br, int numDist) {
+        return readClusters(br, numDist, MAX_PREFIX_ALPHABET);
+    }
+
+    /**
+     * Reads the clustering of distribution contexts from a context map whose prefix codes have at most a number of
+     * symbols.
+     *
+     * @param br the bitstream
+     * @param numDist the number of contexts
+     * @param alphabetLimit the largest number of symbols of a prefix code accepted
+     * @return {@code {{numClusters}, clusterOfContext}}
+     * @throws MediaException.Malformed if the clustering is invalid or leaves a cluster unused
+     * @throws MediaException.Unsupported if a prefix code has more symbols than {@code alphabetLimit}
+     */
+    private static int[][] readClusters(JxlBitReader br, int numDist, int alphabetLimit) {
         var clusters = new int[numDist];
         if (numDist == 1) {
             return new int[][]{{1}, clusters};
@@ -503,7 +544,7 @@ public final class EntropyDecoder {
             }
         } else {
             var useMtf = br.readBool();
-            var decoder = read(br, 1, numDist > 2);
+            var decoder = read(br, 1, numDist > 2, alphabetLimit);
             decoder.begin(br);
             for (var i = 0; i < numDist; i++) {
                 var value = decoder.readUint(br, 0);

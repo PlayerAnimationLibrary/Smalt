@@ -10,6 +10,9 @@ import com.github.auties00.smalt.image.gif.GifDecoder;
 import com.github.auties00.smalt.image.jpeg.JpegDecoder;
 import com.github.auties00.smalt.image.jpeg.JpegEncoder;
 import com.github.auties00.smalt.image.jpeg.JpegEncoderOptions;
+import com.github.auties00.smalt.image.jxl.JxlDecoder;
+import com.github.auties00.smalt.image.jxl.JxlEncoder;
+import com.github.auties00.smalt.image.jxl.JxlEncoderOptions;
 import com.github.auties00.smalt.image.ops.BlendMode;
 import com.github.auties00.smalt.image.ops.BlurMethod;
 import com.github.auties00.smalt.image.ops.CompositeOptions;
@@ -26,13 +29,16 @@ import com.github.auties00.smalt.image.png.PngEncoderOptions;
 import com.github.auties00.smalt.io.MediaSource;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 
 /**
- * The still-image workloads of {@link JitWorkload}: the JPEG send path, PNG and GIF decoding and
- * the color conversions, each on synthetic natural-looking content encoded once at start-up by
+ * The still-image workloads of {@link JitWorkload}: the JPEG send path, PNG and GIF decoding, PNG and
+ * JPEG XL decoding into caller memory, and the color conversions, each on synthetic natural-looking content encoded
+ * once at start-up by
  * the module's own encoders (and a small GIF writer here), so they run without ffmpeg. One frame
  * is one image operation, or one frame of the animated GIF.
  */
@@ -98,6 +104,66 @@ final class ImageJitWorkloads {
                 sink += PngDecoder.decode(MediaSource.of(adaptive), ImageDecoderOptions.defaults()).picture().width();
             }
             return 3 * count;
+        });
+    }
+
+    /**
+     * Decodes the three files of {@link #pngDecode} from direct buffers into one direct buffer.
+     */
+    static JitWorkload.Workload pngDecodeInto(int count) {
+        var photoPicture = rgba(JitWorkload.synthesize(1024, 768, 1).getFirst(), false);
+        var files = List.of(cycledFilterPng(photoPicture),
+                cycledFilterPng(rgba(JitWorkload.synthesize(512, 512, 1).getFirst(), true)),
+                PngEncoder.encode(photoPicture, PngEncoderOptions.defaults()));
+        var sources = files.stream().map(file -> ByteBuffer.allocateDirect(file.length).put(file).flip()).toList();
+        var target = MemorySegment.ofBuffer(ByteBuffer.allocateDirect(4 * 1024 * 768));
+        return JitWorkload.named("pngdecinto", () -> {
+            for (var i = 0; i < count; i++) {
+                for (var source : sources) {
+                    var pixels = PngDecoder.decodeInto(MediaSource.of(source.duplicate()), (width, height) -> target);
+                    sink += pixels.width();
+                }
+            }
+            return 3 * count;
+        });
+    }
+
+    /**
+     * Decodes a 512x512 sticker with alpha, as the module's encoder writes it losslessly and lossily, from direct
+     * buffers into one direct buffer.
+     */
+    static JitWorkload.Workload jxlDecodeInto(int count) {
+        var sticker = rgba(JitWorkload.synthesize(512, 512, 1).getFirst(), true);
+        var files = List.of(JxlEncoder.encode(sticker, JxlEncoderOptions.lossless()),
+                JxlEncoder.encode(sticker, JxlEncoderOptions.defaults()));
+        var sources = files.stream().map(file -> ByteBuffer.allocateDirect(file.length).put(file).flip()).toList();
+        var target = MemorySegment.ofBuffer(ByteBuffer.allocateDirect(4 * 512 * 512));
+        return JitWorkload.named("jxldecinto", () -> {
+            for (var i = 0; i < count; i++) {
+                for (var source : sources) {
+                    var pixels = JxlDecoder.decodeInto(MediaSource.of(source.duplicate()), (width, height) -> target);
+                    sink += pixels.width();
+                }
+            }
+            return 2 * count;
+        });
+    }
+
+    /**
+     * Encodes a 256x256 sticker with alpha from a direct buffer, losslessly at the fast effort and lossily.
+     */
+    static JitWorkload.Workload jxlEncodeFromMemory(int count) {
+        var sticker = rgba(JitWorkload.synthesize(256, 256, 1).getFirst(), true);
+        var pixels = MemorySegment.ofBuffer(ByteBuffer.allocateDirect(sticker.pixels().length).put(sticker.pixels())
+                .flip());
+        var modes = List.of(JxlEncoderOptions.lossless().toBuilder().effort(1).build(), JxlEncoderOptions.defaults());
+        return JitWorkload.named("jxlencmem", () -> {
+            for (var i = 0; i < count; i++) {
+                for (var mode : modes) {
+                    sink += JxlEncoder.encode(pixels, 256, 256, true, mode).length;
+                }
+            }
+            return 2 * count;
         });
     }
 

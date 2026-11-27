@@ -183,9 +183,10 @@ public final class ModularEncoder {
      * @param sampleFraction the fraction of pixels sampled for learning
      * @param fastDecodeMultiplier how much more a split avoiding the weighted predictor or using static
      * properties may cost and still be preferred
+     * @param maxNodes the most nodes a learned tree may have, at least 1
      */
     public record TreeSettings(int firstStream, int kind, int[] predictors, int[] properties, int maxPropertyValues,
-                               float nodeThreshold, float sampleFraction, float fastDecodeMultiplier) {
+                               float nodeThreshold, float sampleFraction, float fastDecodeMultiplier, int maxNodes) {
         /**
          * Returns settings for a fixed or single-leaf tree.
          *
@@ -194,7 +195,8 @@ public final class ModularEncoder {
          * @return the settings
          */
         public static TreeSettings fixed(int firstStream, int kind) {
-            return new TreeSettings(firstStream, kind, new int[]{Predictors.GRADIENT}, new int[0], 0, 0, 0, 1);
+            return new TreeSettings(firstStream, kind, new int[]{Predictors.GRADIENT}, new int[0], 0, 0, 0, 1,
+                    Integer.MAX_VALUE);
         }
     }
 

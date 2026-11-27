@@ -8,6 +8,7 @@ import com.github.auties00.smalt.image.jxl.internal.header.FrameHeader;
 import com.github.auties00.smalt.image.jxl.internal.header.ImageHeader;
 import com.github.auties00.smalt.image.jxl.internal.modular.ModularChannel;
 import com.github.auties00.smalt.image.jxl.internal.vardct.VarDctFrame;
+import com.github.auties00.smalt.internal.limits.LimitChecks;
 import com.github.auties00.smalt.internal.task.ParallelBands;
 
 import java.util.List;
@@ -95,11 +96,55 @@ public final class FrameDecoder {
     public static DecodedFrame decode(Sections sections, ImageHeader image, FrameHeader frame, float[][] lfFrame,
                                       int lfWidth, int lfHeight, MediaLimits limits, boolean coefficientsOnly,
                                       int maxPasses) {
-        var lfGlobal = LfGlobal.read(sections.lfGlobal(), image, frame, limits);
+        return decode(sections, image, frame, lfFrame, lfWidth, lfHeight, limits, coefficientsOnly, maxPasses, false);
+    }
+
+    /**
+     * Decodes a modular frame whose coding is held to what the lossless encoder writes, so that the samples of the
+     * frame bound the work of decoding it.
+     *
+     * @param sections the frame's sections
+     * @param image the image header
+     * @param frame the frame header: a modular frame of one pass, without patches, splines or noise
+     * @param limits the resource bounds
+     * @return the decoded planes
+     * @throws MediaException.Malformed if the frame is invalid
+     * @throws MediaException.Unsupported if its modular coding is not bounded, as
+     * {@link LfGlobal#read(com.github.auties00.smalt.image.jxl.internal.bitstream.JxlBitReader, ImageHeader,
+     * FrameHeader, MediaLimits, boolean)} describes
+     * @throws MediaException.LimitExceeded if it exceeds the limits
+     */
+    public static DecodedFrame decodeBounded(Sections sections, ImageHeader image, FrameHeader frame,
+                                             MediaLimits limits) {
+        return decode(sections, image, frame, null, 0, 0, limits, false, frame.numPasses, true);
+    }
+
+    /**
+     * Decodes a frame as {@link #decode(Sections, ImageHeader, FrameHeader, float[][], int, int, MediaLimits, boolean,
+     * int)} describes, optionally holding its modular coding to what the lossless encoder writes.
+     *
+     * @param sections the frame's sections
+     * @param image the image header
+     * @param frame the frame header
+     * @param lfFrame the X, Y and B planes of the LF frame this frame uses, or {@code null}
+     * @param lfWidth the width of the LF frame planes
+     * @param lfHeight the height of the LF frame planes
+     * @param limits the resource bounds
+     * @param coefficientsOnly whether to stop before the dequantization
+     * @param maxPasses the number of leading passes wanted, 0 for the LF only
+     * @param bounded whether the modular coding of the frame is bounded
+     * @return the decoded frame, with the number of passes actually decoded
+     */
+    private static DecodedFrame decode(Sections sections, ImageHeader image, FrameHeader frame, float[][] lfFrame,
+                                       int lfWidth, int lfHeight, MediaLimits limits, boolean coefficientsOnly,
+                                       int maxPasses, boolean bounded) {
+        // A frame declares its own size, which a crop can make larger than the image the limits were checked on.
+        LimitChecks.checkPicture(limits, frame.width, frame.height);
+        var lfGlobal = LfGlobal.read(sections.lfGlobal(), image, frame, limits, bounded);
         var tree = lfGlobal.globalTree();
         var bitDepth = image.bitDepth().bitsPerSample();
-        var groups = lfGlobal.modular() == null ? null
-                : new ModularGroups(lfGlobal.modular(), lfGlobal.modularGlobalEnd(), frame, tree, bitDepth, limits);
+        var groups = lfGlobal.modular() == null ? null : new ModularGroups(lfGlobal.modular(),
+                lfGlobal.modularGlobalEnd(), frame, tree, bitDepth, limits, bounded);
         VarDctFrame varDct = null;
         var useLfFrame = frame.hasFlag(FrameHeader.FLAG_USE_LF_FRAME);
         if (frame.encoding == FrameHeader.VARDCT) {

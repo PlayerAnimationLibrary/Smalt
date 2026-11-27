@@ -6,7 +6,7 @@ import com.github.auties00.smalt.image.Picture;
 import com.github.auties00.smalt.image.RgbaPicture;
 import com.github.auties00.smalt.image.color.ProfileColorSpace;
 import com.github.auties00.smalt.image.jxl.internal.encode.HeaderWriter;
-import com.github.auties00.smalt.image.jxl.internal.encode.JxlBitWriter;
+import com.github.auties00.smalt.image.jxl.internal.encode.BitWriterChain;
 import com.github.auties00.smalt.image.jxl.internal.encode.JxlImageEncoder;
 import com.github.auties00.smalt.image.jxl.internal.header.ExtraChannelInfo;
 import com.github.auties00.smalt.image.jxl.internal.header.ImageHeader;
@@ -46,7 +46,7 @@ public final class JxlAnimationEncoder {
 
     private final JxlEncoderOptions options;
 
-    private final JxlBitWriter out = new JxlBitWriter(1 << 16);
+    private final BitWriterChain out = new BitWriterChain(4096);
 
     private ImageHeader header;
 
@@ -344,7 +344,7 @@ public final class JxlAnimationEncoder {
      */
     public void finish(MediaSink sink) {
         Objects.requireNonNull(sink, "sink");
-        sink.write(finish());
+        file().writeTo(sink);
     }
 
     /**
@@ -354,6 +354,11 @@ public final class JxlAnimationEncoder {
      * @throws IllegalStateException if no frame was added or the animation is finished
      */
     public byte[] finish() {
+        var file = file();
+        return Guards.encoding("JPEG XL animation", file::toByteArray);
+    }
+
+    private BitWriterChain file() {
         if (finished) {
             throw new IllegalStateException("the animation is finished");
         }
@@ -364,7 +369,7 @@ public final class JxlAnimationEncoder {
         try (var _ = ParallelBands.operation()) {
             return Guards.encoding("JPEG XL animation", () -> {
                 flush(true);
-                return JxlEncoder.wrap(out.toByteArray(), options, null);
+                return JxlEncoder.wrap(out, header, options);
             });
         }
     }

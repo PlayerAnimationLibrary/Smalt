@@ -7,6 +7,7 @@ import com.github.auties00.smalt.image.Orientation;
 import com.github.auties00.smalt.image.Rgba16Picture;
 import com.github.auties00.smalt.image.RgbaPicture;
 import com.github.auties00.smalt.image.ops.ImageOps;
+import com.github.auties00.smalt.testkit.image.PixelTargets;
 import com.github.auties00.smalt.testkit.image.RasterTesting;
 import com.github.auties00.smalt.io.MediaSource;
 import com.github.auties00.smalt.testkit.Conformance;
@@ -16,6 +17,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -152,6 +156,41 @@ class PngSuiteTest {
     void rejectsCorrupt(String name) {
         var data = file(name);
         assertThrows(MediaException.Malformed.class, () -> PngDecoder.decode(MediaSource.of(data), ImageDecoderOptions.defaults()));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("valid")
+    @DisplayName("decodes every valid image, from an array or from native memory, into native and heap memory, byte"
+            + " for byte as decode")
+    void decodesInto(String name) {
+        var data = file(name);
+        var expected = PngDecoder.decode(MediaSource.of(data));
+        try (var arena = Arena.ofShared()) {
+            var offHeap = new MemorySegment[1];
+            var pixels = PngDecoder.decodeInto(MediaSource.of(data),
+                    (width, height) -> offHeap[0] = arena.allocate(4L * width * height));
+            PixelTargets.assertWritten(expected, offHeap[0], pixels);
+            var source = arena.allocate(data.length);
+            MemorySegment.copy(data, 0, source, ValueLayout.JAVA_BYTE, 0, data.length);
+            var fromNative = (RgbaPicture) PngDecoder.decode(MediaSource.of(source)).picture();
+            assertArrayEquals(RasterTesting.tight((RgbaPicture) expected.picture()), RasterTesting.tight(fromNative));
+            pixels = PngDecoder.decodeInto(MediaSource.of(source),
+                    (width, height) -> offHeap[0] = arena.allocate(4L * width * height));
+            PixelTargets.assertWritten(expected, offHeap[0], pixels);
+        }
+        var heap = new MemorySegment[1];
+        var pixels = PngDecoder.decodeInto(MediaSource.of(data),
+                (width, height) -> heap[0] = MemorySegment.ofArray(new byte[4 * width * height]));
+        PixelTargets.assertWritten(expected, heap[0], pixels);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("corrupt")
+    @DisplayName("rejects every corrupt image as malformed when decoding into caller memory")
+    void rejectsCorruptInto(String name) {
+        var data = file(name);
+        assertThrows(MediaException.Malformed.class, () -> PngDecoder.decodeInto(MediaSource.of(data),
+                (width, height) -> MemorySegment.ofArray(new byte[4 * width * height])));
     }
 
     @Test

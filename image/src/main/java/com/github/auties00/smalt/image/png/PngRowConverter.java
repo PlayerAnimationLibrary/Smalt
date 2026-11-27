@@ -3,6 +3,10 @@ package com.github.auties00.smalt.image.png;
 import com.github.auties00.smalt.MediaException;
 import com.github.auties00.smalt.internal.io.ByteArrays;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
+
 /**
  * Converts reconstructed PNG scanlines of any color type and bit depth to packed RGBA8.
  *
@@ -17,8 +21,22 @@ import com.github.auties00.smalt.internal.io.ByteArrays;
  * <p>Indexed-color and low-depth grayscale pixels go through a 256-entry table of packed pixels.
  * An index beyond the palette makes {@link #convert(byte[], int, int, byte[], int, int)} raise
  * {@link MediaException.Malformed}, as libpng does.
+ *
+ * <p>{@link #convert(byte[], int, int, MemorySegment, long, int)} writes the same pixels into a memory segment, for
+ * decoding into caller memory; each of its conversions repeats the loop of the array conversion of the same name.
+ *
+ * @implNote This implementation keeps the array conversions apart from the segment ones: measured without the Vector
+ * API, with these conversions and {@link ScalarPngFilterKernel}'s unfilters both going through the segment loops,
+ * their arrays wrapped by {@link MemorySegment#ofArray(byte[])} on every call, {@code decode()} of 142 textures of
+ * 16x16 to 128x128 pixels was 4 percent slower, while a 4000x3000 truecolor with alpha image, a 4000x3000 palette
+ * image and a 2000x1500 16-bit truecolor image decoded 3 to 9 percent faster.
  */
 final class PngRowConverter {
+    /**
+     * A packed RGBA8 pixel in a memory segment: the little-endian {@code int} whose bytes are R, G, B, A.
+     */
+    static final ValueLayout.OfInt PIXEL = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+
     /**
      * Pixels looked up in {@link #table} by an index or gray level of up to 8 bits.
      */
@@ -219,6 +237,33 @@ final class PngRowConverter {
                     convertRgb8(source, sourceOffset, count, target, targetOffset, targetStep);
                 }
             }
+            case RGB8_KEY -> convertRgb8Keyed(source, sourceOffset, count, target, targetOffset, targetStep);
+            case RGBA8 -> convertRgba8(source, sourceOffset, count, target, targetOffset, targetStep);
+            case GRAY_ALPHA8 -> convertGrayAlpha8(source, sourceOffset, count, target, targetOffset, targetStep);
+            case GRAY16 -> convertGray16(source, sourceOffset, count, target, targetOffset, targetStep);
+            case RGB16 -> convertRgb16(source, sourceOffset, count, target, targetOffset, targetStep);
+            case GRAY_ALPHA16 -> convertGrayAlpha16(source, sourceOffset, count, target, targetOffset, targetStep);
+            default -> convertRgba16(source, sourceOffset, count, target, targetOffset, targetStep);
+        }
+    }
+
+    /**
+     * Converts {@code count} pixels of a reconstructed scanline to RGBA8 in a memory segment, writing the bytes
+     * {@link #convert(byte[], int, int, byte[], int, int)} writes into an array.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first byte of the scanline
+     * @param count the number of pixels to convert
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between consecutive destination pixels, a multiple of 4
+     * @throws MediaException.Malformed if an indexed-color pixel refers past the palette
+     */
+    void convert(byte[] source, int sourceOffset, int count, MemorySegment target, long targetOffset,
+                 int targetStep) {
+        switch (kind) {
+            case TABLE -> convertTable(source, sourceOffset, count, target, targetOffset, targetStep);
+            case RGB8 -> convertRgb8(source, sourceOffset, count, target, targetOffset, targetStep);
             case RGB8_KEY -> convertRgb8Keyed(source, sourceOffset, count, target, targetOffset, targetStep);
             case RGBA8 -> convertRgba8(source, sourceOffset, count, target, targetOffset, targetStep);
             case GRAY_ALPHA8 -> convertGrayAlpha8(source, sourceOffset, count, target, targetOffset, targetStep);
@@ -500,6 +545,211 @@ final class PngRowConverter {
             var b = reduce16(ByteArrays.u16be(source, s + 4));
             var a = reduce16(ByteArrays.u16be(source, s + 6));
             ByteArrays.put32le(target, targetOffset + i * targetStep, pack(r, g, b, a));
+        }
+    }
+
+    /**
+     * Converts pixels through {@link #table} into a segment.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     * @throws MediaException.Malformed if an index is at or above {@link #tableSize}
+     */
+    private void convertTable(byte[] source, int sourceOffset, int count, MemorySegment target, long targetOffset,
+                              int targetStep) {
+        var lookup = table;
+        var limit = tableSize - 1;
+        var invalid = 0;
+        if (indexBits == 8) {
+            for (var i = 0; i < count; i++) {
+                var index = source[sourceOffset + i] & 0xFF;
+                invalid |= limit - index;
+                target.set(PIXEL, targetOffset + (long) i * targetStep, lookup[index]);
+            }
+        } else {
+            var bits = indexBits;
+            var perByte = 8 / bits;
+            var mask = (1 << bits) - 1;
+            for (var i = 0; i < count; i++) {
+                var packed = source[sourceOffset + i / perByte] & 0xFF;
+                var shift = 8 - bits - (i % perByte) * bits;
+                var index = (packed >>> shift) & mask;
+                invalid |= limit - index;
+                target.set(PIXEL, targetOffset + (long) i * targetStep, lookup[index]);
+            }
+        }
+        if (invalid < 0) {
+            throw new MediaException.Malformed("PNG pixel refers past the " + tableSize + "-entry palette");
+        }
+    }
+
+    /**
+     * Converts 8-bit truecolor pixels into a segment.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     */
+    private static void convertRgb8(byte[] source, int sourceOffset, int count, MemorySegment target,
+                                    long targetOffset, int targetStep) {
+        for (var i = 0; i < count; i++) {
+            var s = sourceOffset + i * 3;
+            target.set(PIXEL, targetOffset + (long) i * targetStep,
+                    pack(source[s], source[s + 1], source[s + 2], 0xFF));
+        }
+    }
+
+    /**
+     * Converts 8-bit truecolor pixels with a transparency key into a segment.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     */
+    private void convertRgb8Keyed(byte[] source, int sourceOffset, int count, MemorySegment target,
+                                  long targetOffset, int targetStep) {
+        var red = keyRed;
+        var green = keyGreen;
+        var blue = keyBlue;
+        for (var i = 0; i < count; i++) {
+            var s = sourceOffset + i * 3;
+            var r = source[s] & 0xFF;
+            var g = source[s + 1] & 0xFF;
+            var b = source[s + 2] & 0xFF;
+            var alpha = r == red && g == green && b == blue ? 0 : 0xFF;
+            target.set(PIXEL, targetOffset + (long) i * targetStep, pack(r, g, b, alpha));
+        }
+    }
+
+    /**
+     * Copies 8-bit truecolor with alpha pixels into a segment.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     */
+    private static void convertRgba8(byte[] source, int sourceOffset, int count, MemorySegment target,
+                                     long targetOffset, int targetStep) {
+        for (var i = 0; i < count; i++) {
+            target.set(PIXEL, targetOffset + (long) i * targetStep, ByteArrays.i32le(source, sourceOffset + i * 4));
+        }
+    }
+
+    /**
+     * Converts 8-bit grayscale with alpha pixels into a segment.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     */
+    private static void convertGrayAlpha8(byte[] source, int sourceOffset, int count, MemorySegment target,
+                                          long targetOffset, int targetStep) {
+        for (var i = 0; i < count; i++) {
+            var s = sourceOffset + i * 2;
+            var gray = source[s] & 0xFF;
+            target.set(PIXEL, targetOffset + (long) i * targetStep, pack(gray, gray, gray, source[s + 1]));
+        }
+    }
+
+    /**
+     * Converts 16-bit grayscale pixels into a segment, applying the transparency key when present.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     */
+    private void convertGray16(byte[] source, int sourceOffset, int count, MemorySegment target, long targetOffset,
+                               int targetStep) {
+        var key = keyed ? keyRed : -1;
+        for (var i = 0; i < count; i++) {
+            var sample = ByteArrays.u16be(source, sourceOffset + i * 2);
+            var gray = reduce16(sample);
+            target.set(PIXEL, targetOffset + (long) i * targetStep, pack(gray, gray, gray, sample == key ? 0 : 0xFF));
+        }
+    }
+
+    /**
+     * Converts 16-bit truecolor pixels into a segment, applying the transparency key when present.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     */
+    private void convertRgb16(byte[] source, int sourceOffset, int count, MemorySegment target, long targetOffset,
+                              int targetStep) {
+        var checkKey = keyed;
+        for (var i = 0; i < count; i++) {
+            var s = sourceOffset + i * 6;
+            var r = ByteArrays.u16be(source, s);
+            var g = ByteArrays.u16be(source, s + 2);
+            var b = ByteArrays.u16be(source, s + 4);
+            var alpha = checkKey && r == keyRed && g == keyGreen && b == keyBlue ? 0 : 0xFF;
+            target.set(PIXEL, targetOffset + (long) i * targetStep,
+                    pack(reduce16(r), reduce16(g), reduce16(b), alpha));
+        }
+    }
+
+    /**
+     * Converts 16-bit grayscale with alpha pixels into a segment.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     */
+    private static void convertGrayAlpha16(byte[] source, int sourceOffset, int count, MemorySegment target,
+                                           long targetOffset, int targetStep) {
+        for (var i = 0; i < count; i++) {
+            var s = sourceOffset + i * 4;
+            var gray = reduce16(ByteArrays.u16be(source, s));
+            var alpha = reduce16(ByteArrays.u16be(source, s + 2));
+            target.set(PIXEL, targetOffset + (long) i * targetStep, pack(gray, gray, gray, alpha));
+        }
+    }
+
+    /**
+     * Converts 16-bit truecolor with alpha pixels into a segment.
+     *
+     * @param source the scanline
+     * @param sourceOffset the index of the first scanline byte
+     * @param count the number of pixels
+     * @param target the destination
+     * @param targetOffset the offset of the first destination pixel
+     * @param targetStep the byte distance between destination pixels
+     */
+    private static void convertRgba16(byte[] source, int sourceOffset, int count, MemorySegment target,
+                                      long targetOffset, int targetStep) {
+        for (var i = 0; i < count; i++) {
+            var s = sourceOffset + i * 8;
+            var r = reduce16(ByteArrays.u16be(source, s));
+            var g = reduce16(ByteArrays.u16be(source, s + 2));
+            var b = reduce16(ByteArrays.u16be(source, s + 4));
+            var a = reduce16(ByteArrays.u16be(source, s + 6));
+            target.set(PIXEL, targetOffset + (long) i * targetStep, pack(r, g, b, a));
         }
     }
 }

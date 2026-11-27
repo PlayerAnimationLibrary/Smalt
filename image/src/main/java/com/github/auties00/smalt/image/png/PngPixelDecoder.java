@@ -4,18 +4,21 @@ import com.github.auties00.smalt.MediaException;
 import com.github.auties00.smalt.image.internal.zlib.ZlibInflater;
 import com.github.auties00.smalt.internal.task.ParallelBands;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.zip.DataFormatException;
 
 /**
  * Decompresses, unfilters and converts the image data of a PNG static image or APNG frame to
  * RGBA8.
  *
- * <p>The zlib stream is inflated with {@link ZlibInflater} into a staging buffer holding a batch of
+ * <p>The zlib stream is read in place and inflated with {@link ZlibInflater} into a staging buffer holding a batch of
  * whole scanlines (filter type byte included), and never beyond the exact number of bytes the
  * image needs ({@code height * (1 + rowBytes)}, summed over the seven passes when interlaced): a
  * stream that would inflate further is simply not read past that point, so no input can make the
  * decoder produce more than the header declares. Data after the end of the image is ignored, and
- * the zlib Adler-32 trailer is not checked (each chunk's CRC-32 already covers the data). A stream
+ * the zlib Adler-32 trailer is not checked (each chunk's CRC-32 already covers the data), unless
+ * {@link #requireEnd(PngReader)} checks both. A stream
  * that ends early, is corrupt, or needs a preset dictionary raises
  * {@link MediaException.Malformed}.
  *
@@ -29,6 +32,10 @@ import java.util.zip.DataFormatException;
  * other format into a scanline buffer that a {@link PngRowConverter} then converts. Interlaced
  * images are decoded pass by pass (Adam7, PNG 3rd edition 8.1) and each reduced image's pixels
  * are scattered to their final positions.
+ *
+ * <p>The destination is an RGBA8 array, a 16-bit RGBA array, or RGBA8 caller memory; scanlines reconstructed
+ * straight into caller memory go through the segment loops of {@link ScalarPngFilterKernel}, the others through
+ * the decoder's {@link PngFilterKernel}.
  */
 final class PngPixelDecoder implements AutoCloseable {
     /**
@@ -50,11 +57,6 @@ final class PngPixelDecoder implements AutoCloseable {
      * The row step of each Adam7 pass.
      */
     private static final int[] PASS_DY = {8, 8, 8, 4, 4, 2, 2};
-
-    /**
-     * The size of the compressed-input buffer.
-     */
-    private static final int INPUT_SIZE = 256 * 1024;
 
     /**
      * The target size of the staging storage: one buffer of this size for an image that fits in
@@ -93,11 +95,6 @@ final class PngPixelDecoder implements AutoCloseable {
      * The zlib decompressor, reset for every image.
      */
     private final ZlibInflater inflater;
-
-    /**
-     * The compressed-input buffer, sized on first use.
-     */
-    private byte[] input;
 
     /**
      * A staging buffer, which holds a batch of inflated scanlines, each preceded by its filter
@@ -213,7 +210,37 @@ final class PngPixelDecoder implements AutoCloseable {
     }
 
     /**
-     * Grows the scanline, staging and input buffers for an image.
+     * Decodes one image from the open data stream of {@code reader} into caller memory, as packed RGBA8 rows
+     * without padding.
+     *
+     * @param reader the reader whose open data stream supplies the zlib stream
+     * @param width the image width in pixels
+     * @param height the image height in pixels
+     * @param target the destination, of at least {@code 4 * width * height} bytes
+     * @throws MediaException.Malformed if the data is truncated, corrupt, uses an invalid filter
+     * type, or refers past the palette
+     */
+    void decodeInto(PngReader reader, int width, int height, MemorySegment target) {
+        inflater.reset();
+        var rowBytes = (int) header.rowBytes(width);
+        ensureBuffers(rowBytes, (long) height * (rowBytes + 1));
+        var stride = 4L * width;
+        if (header.interlaced()) {
+            for (var pass = 0; pass < 7; pass++) {
+                var passWidth = (width - PASS_X[pass] + PASS_DX[pass] - 1) / PASS_DX[pass];
+                var passHeight = (height - PASS_Y[pass] + PASS_DY[pass] - 1) / PASS_DY[pass];
+                if (passWidth > 0 && passHeight > 0) {
+                    decodeRowsInto(reader, passWidth, passHeight, target,
+                            PASS_Y[pass] * stride + PASS_X[pass] * 4L, stride * PASS_DY[pass], PASS_DX[pass] * 4);
+                }
+            }
+        } else {
+            decodeRowsInto(reader, width, height, target, 0, stride, 4);
+        }
+    }
+
+    /**
+     * Grows the scanline and staging buffers for an image.
      *
      * <p>Small images get buffers no larger than their inflated data, so decoding an icon does
      * not allocate megabytes; images larger than {@link #STAGING_SIZE} get two staging buffers of
@@ -238,10 +265,6 @@ final class PngPixelDecoder implements AutoCloseable {
         }
         if (pipelined && ahead == null) {
             ahead = new byte[staging.length];
-        }
-        var inputSize = (int) Math.max(4096, Math.min(INPUT_SIZE, imageBytes));
-        if (input == null || input.length < inputSize) {
-            input = new byte[inputSize];
         }
     }
 
@@ -334,6 +357,91 @@ final class PngPixelDecoder implements AutoCloseable {
     }
 
     /**
+     * Decodes the scanlines of an image or of one Adam7 pass into caller memory, as
+     * {@link #decodeRows(PngReader, int, int, byte[], short[], int, int, int)} decodes them into an array.
+     *
+     * <p>Scanlines that have the RGBA8 layout, those of an 8-bit truecolor with alpha image that is not interlaced or
+     * of its last Adam7 pass, are reconstructed straight into the memory one at a time; the others are reconstructed
+     * into the scanline buffers and converted into it.
+     *
+     * @implNote This implementation repeats the batch loop of {@code decodeRows} rather than sharing it through a
+     * destination interface: measured without the Vector API on a 4000x3000 8-bit truecolor with alpha image,
+     * sharing it made {@code decode()} 2 to 3 percent slower in two designs, the extra time spent reconstructing
+     * Paeth scanlines, while with the repeated loop {@code decode()} runs as fast as upstream's. The scanlines it
+     * reconstructs in the memory go through the scalar segment loops of {@link ScalarPngFilterKernel}, also when the
+     * Vector API is enabled.
+     * @param reader the data source
+     * @param width the width of the (reduced) image in pixels
+     * @param height the height of the (reduced) image in pixels
+     * @param target the destination
+     * @param targetOffset the offset of the destination pixel of the first scanline's first pixel
+     * @param rowStep the byte distance between the destinations of consecutive scanlines
+     * @param pixelStep the byte distance between the destinations of consecutive pixels
+     */
+    private void decodeRowsInto(PngReader reader, int width, int height, MemorySegment target, long targetOffset,
+                                long rowStep, int pixelStep) {
+        var rowBytes = (int) header.rowBytes(width);
+        var distance = header.filterDistance();
+        var direct = pixelStep == 4 && header.colorType() == PngHeader.RGBA && header.bitDepth() == 8;
+        var lineBytes = rowBytes + 1;
+        var batchRows = Math.max(1, staging.length / lineBytes);
+        var zeroRow = MemorySegment.ofArray(zero);
+        var above = zero;
+        var buffer = staging;
+        var spareBuffer = ahead;
+        inflateFully(reader, buffer, 0, Math.min(batchRows, height) * lineBytes);
+        for (var y = 0; y < height; ) {
+            var batch = Math.min(batchRows, height - y);
+            var following = Math.min(batchRows, height - y - batch);
+            ParallelBands.Pending<Void> pending = null;
+            if (following > 0 && spareBuffer != null) {
+                var nextBuffer = spareBuffer;
+                var nextLength = following * lineBytes;
+                pending = ParallelBands.start(() -> inflateFully(reader, nextBuffer, 0, nextLength));
+            }
+            try {
+                for (var line = 0; line < batch; line++, y++) {
+                    var raw = line * lineBytes;
+                    var type = buffer[raw] & 0xFF;
+                    var destination = targetOffset + y * rowStep;
+                    if (direct) {
+                        unfilterInto(type, buffer, raw + 1, target, destination, y == 0 ? zeroRow : target,
+                                y == 0 ? 0 : destination - rowStep, rowBytes, distance);
+                        continue;
+                    }
+                    var row = free(above, null);
+                    if (line + 1 < batch && (type == 3 || type == 4) && (buffer[raw + lineBytes] & 0xFF) == type) {
+                        var next = free(above, row);
+                        unfilterPair(type, buffer, raw + 1, row, 0, next, 0, above, 0, rowBytes, distance);
+                        converter.convert(row, 0, width, target, destination, pixelStep);
+                        line++;
+                        y++;
+                        converter.convert(next, 0, width, target, destination + rowStep, pixelStep);
+                        above = next;
+                    } else {
+                        unfilter(type, buffer, raw + 1, row, 0, above, 0, rowBytes, distance);
+                        converter.convert(row, 0, width, target, destination, pixelStep);
+                        above = row;
+                    }
+                }
+            } catch (RuntimeException | Error failure) {
+                if (pending != null) {
+                    pending.cancel();
+                }
+                throw failure;
+            }
+            if (pending != null) {
+                pending.join();
+                var swap = buffer;
+                buffer = spareBuffer;
+                spareBuffer = swap;
+            } else if (following > 0) {
+                inflateFully(reader, buffer, 0, following * lineBytes);
+            }
+        }
+    }
+
+    /**
      * Converts a reconstructed scanline into whichever destination is set.
      *
      * @param row         the scanline
@@ -348,6 +456,35 @@ final class PngPixelDecoder implements AutoCloseable {
             converter.convertWide(row, 0, width, wide, destination, pixelStep);
         } else {
             converter.convert(row, 0, width, target, destination, pixelStep);
+        }
+    }
+
+    /**
+     * Reconstructs one scanline into caller memory, as
+     * {@link #unfilter(int, byte[], int, byte[], int, byte[], int, int, int)} reconstructs it into an array.
+     *
+     * @param type the filter type byte
+     * @param raw the array holding the filtered scanline
+     * @param rawOffset the index of its first byte
+     * @param out the destination
+     * @param outOffset the offset of the first reconstructed byte
+     * @param above the reconstructed prior scanline
+     * @param aboveOffset the offset of its first byte
+     * @param length the scanline length
+     * @param distance the filter distance
+     * @throws MediaException.Malformed if the filter type is not 0 to 4
+     */
+    private static void unfilterInto(int type, byte[] raw, int rawOffset, MemorySegment out, long outOffset,
+                                     MemorySegment above, long aboveOffset, int length, int distance) {
+        switch (type) {
+            case 0 -> MemorySegment.copy(raw, rawOffset, out, ValueLayout.JAVA_BYTE, outOffset, length);
+            case 1 -> ScalarPngFilterKernel.unfilterSub(raw, rawOffset, out, outOffset, length, distance);
+            case 2 -> ScalarPngFilterKernel.unfilterUp(raw, rawOffset, out, outOffset, above, aboveOffset, length);
+            case 3 -> ScalarPngFilterKernel.unfilterAverage(raw, rawOffset, out, outOffset, above, aboveOffset, length,
+                    distance);
+            case 4 -> ScalarPngFilterKernel.unfilterPaeth(raw, rawOffset, out, outOffset, above, aboveOffset, length,
+                    distance);
+            default -> throw new MediaException.Malformed("invalid PNG filter type " + type);
         }
     }
 
@@ -451,11 +588,12 @@ final class PngPixelDecoder implements AutoCloseable {
                 throw new MediaException.Malformed("PNG image data requires a preset dictionary");
             }
             if (inflater.needsInput()) {
-                var read = reader.readImageData(input, 0, input.length);
-                if (read < 0) {
+                // the reader is read only once the inflater holds no view of the reader's buffer any more
+                var data = reader.readImageData();
+                if (data.byteSize() == 0) {
                     throw new MediaException.Malformed("PNG image data is truncated");
                 }
-                inflater.setInput(input, 0, read);
+                inflater.setInput(data);
                 continue;
             }
             if (inflater.getRemaining() == before && ++stalls > MAX_STALLS) {
@@ -491,16 +629,35 @@ final class PngPixelDecoder implements AutoCloseable {
                 return;
             }
             if (inflater.needsInput()) {
-                var read = reader.readImageData(input, 0, input.length);
-                if (read < 0) {
+                // the reader is read only once the inflater holds no view of the reader's buffer any more
+                var data = reader.readImageData();
+                if (data.byteSize() == 0) {
                     return;
                 }
-                inflater.setInput(input, 0, read);
+                inflater.setInput(data);
                 continue;
             }
             if (inflater.getRemaining() == before && ++stalls > MAX_STALLS) {
                 throw new MediaException.Malformed("PNG image data makes no progress");
             }
+        }
+    }
+
+    /**
+     * Checks, for a decode under {@link com.github.auties00.smalt.image.ImageDecoderOptions#exact()}, that the image
+     * data ends exactly where the zlib stream of the image just decoded ends, its Adler-32 trailer included.
+     *
+     * @param reader the data source
+     * @throws MediaException.Malformed if the stream holds more data than the image, or is corrupt
+     * @throws MediaException.Unsupported if the stream has no end, or image data follows it
+     */
+    void requireEnd(PngReader reader) {
+        checkEnd(reader);
+        if (!inflater.finished()) {
+            throw new MediaException.Unsupported("png image data", "the PNG image data ends before its zlib stream");
+        }
+        if (!inflater.finishedAtInputEnd() || reader.readImageData().byteSize() > 0) {
+            throw new MediaException.Unsupported("png image data", "the PNG image data goes on after its zlib stream");
         }
     }
 

@@ -1,8 +1,17 @@
 package com.github.auties00.smalt.image.png;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+
 /**
  * Implements the PNG filters with plain scalar loops; the reference every other
  * {@link PngFilterKernel} is tested against.
+ *
+ * <p>The static {@code unfilter} methods reconstruct into a memory segment, reading the prior scanline from a
+ * segment, with the arithmetic of the array methods; they serve decoding into caller memory.
+ *
+ * @implNote This implementation keeps the array methods apart from the segment ones, as {@link PngRowConverter}
+ * keeps its conversions, for the measurement noted there.
  */
 final class ScalarPngFilterKernel implements PngFilterKernel {
     /**
@@ -85,6 +94,102 @@ final class ScalarPngFilterKernel implements PngFilterKernel {
             var b = prior[priorOffset + i] & 0xFF;
             var c = prior[priorOffset + i - distance] & 0xFF;
             out[outOffset + i] = (byte) (raw[rawOffset + i] + paeth(a, b, c));
+        }
+    }
+
+    /**
+     * Reverses the Sub filter into a segment, as {@link #unfilterSub(byte[], int, byte[], int, int, int)} does.
+     *
+     * @param raw the filtered scanline
+     * @param rawOffset the index of its first byte
+     * @param out the destination of the reconstructed scanline
+     * @param outOffset the offset of the first reconstructed byte
+     * @param length the number of bytes in the scanline
+     * @param distance the filter distance, from 1 to 8
+     */
+    static void unfilterSub(byte[] raw, int rawOffset, MemorySegment out, long outOffset, int length, int distance) {
+        var head = Math.min(distance, length);
+        for (var i = 0; i < head; i++) {
+            out.set(ValueLayout.JAVA_BYTE, outOffset + i, raw[rawOffset + i]);
+        }
+        for (var i = head; i < length; i++) {
+            out.set(ValueLayout.JAVA_BYTE, outOffset + i,
+                    (byte) (raw[rawOffset + i] + out.get(ValueLayout.JAVA_BYTE, outOffset + i - distance)));
+        }
+    }
+
+    /**
+     * Reverses the Up filter into a segment, as {@link #unfilterUp(byte[], int, byte[], int, byte[], int, int)}
+     * does.
+     *
+     * @param raw the filtered scanline
+     * @param rawOffset the index of its first byte
+     * @param out the destination of the reconstructed scanline
+     * @param outOffset the offset of the first reconstructed byte
+     * @param prior the segment holding the reconstructed prior scanline
+     * @param priorOffset the offset of its first byte
+     * @param length the number of bytes in the scanline
+     */
+    static void unfilterUp(byte[] raw, int rawOffset, MemorySegment out, long outOffset, MemorySegment prior,
+                           long priorOffset, int length) {
+        for (var i = 0; i < length; i++) {
+            out.set(ValueLayout.JAVA_BYTE, outOffset + i,
+                    (byte) (raw[rawOffset + i] + prior.get(ValueLayout.JAVA_BYTE, priorOffset + i)));
+        }
+    }
+
+    /**
+     * Reverses the Average filter into a segment, as
+     * {@link #unfilterAverage(byte[], int, byte[], int, byte[], int, int, int)} does.
+     *
+     * @param raw the filtered scanline
+     * @param rawOffset the index of its first byte
+     * @param out the destination of the reconstructed scanline
+     * @param outOffset the offset of the first reconstructed byte
+     * @param prior the segment holding the reconstructed prior scanline
+     * @param priorOffset the offset of its first byte
+     * @param length the number of bytes in the scanline
+     * @param distance the filter distance, from 1 to 8
+     */
+    static void unfilterAverage(byte[] raw, int rawOffset, MemorySegment out, long outOffset, MemorySegment prior,
+                                long priorOffset, int length, int distance) {
+        var head = Math.min(distance, length);
+        for (var i = 0; i < head; i++) {
+            var b = prior.get(ValueLayout.JAVA_BYTE, priorOffset + i) & 0xFF;
+            out.set(ValueLayout.JAVA_BYTE, outOffset + i, (byte) (raw[rawOffset + i] + (b >>> 1)));
+        }
+        for (var i = head; i < length; i++) {
+            var a = out.get(ValueLayout.JAVA_BYTE, outOffset + i - distance) & 0xFF;
+            var b = prior.get(ValueLayout.JAVA_BYTE, priorOffset + i) & 0xFF;
+            out.set(ValueLayout.JAVA_BYTE, outOffset + i, (byte) (raw[rawOffset + i] + ((a + b) >>> 1)));
+        }
+    }
+
+    /**
+     * Reverses the Paeth filter into a segment, as
+     * {@link #unfilterPaeth(byte[], int, byte[], int, byte[], int, int, int)} does.
+     *
+     * @param raw the filtered scanline
+     * @param rawOffset the index of its first byte
+     * @param out the destination of the reconstructed scanline
+     * @param outOffset the offset of the first reconstructed byte
+     * @param prior the segment holding the reconstructed prior scanline
+     * @param priorOffset the offset of its first byte
+     * @param length the number of bytes in the scanline
+     * @param distance the filter distance, from 1 to 8
+     */
+    static void unfilterPaeth(byte[] raw, int rawOffset, MemorySegment out, long outOffset, MemorySegment prior,
+                              long priorOffset, int length, int distance) {
+        var head = Math.min(distance, length);
+        for (var i = 0; i < head; i++) {
+            out.set(ValueLayout.JAVA_BYTE, outOffset + i,
+                    (byte) (raw[rawOffset + i] + prior.get(ValueLayout.JAVA_BYTE, priorOffset + i)));
+        }
+        for (var i = head; i < length; i++) {
+            var a = out.get(ValueLayout.JAVA_BYTE, outOffset + i - distance) & 0xFF;
+            var b = prior.get(ValueLayout.JAVA_BYTE, priorOffset + i) & 0xFF;
+            var c = prior.get(ValueLayout.JAVA_BYTE, priorOffset + i - distance) & 0xFF;
+            out.set(ValueLayout.JAVA_BYTE, outOffset + i, (byte) (raw[rawOffset + i] + paeth(a, b, c)));
         }
     }
 

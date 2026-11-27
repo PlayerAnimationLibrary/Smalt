@@ -7,6 +7,8 @@ import com.github.auties00.smalt.image.jxl.internal.bitstream.JxlBitReader;
 import com.github.auties00.smalt.image.jxl.internal.header.FrameHeader;
 import com.github.auties00.smalt.image.jxl.internal.header.Toc;
 
+import java.lang.foreign.MemorySegment;
+
 /**
  * Gives access to the sections of a frame's data through its table of contents.
  *
@@ -16,19 +18,9 @@ import com.github.auties00.smalt.image.jxl.internal.header.Toc;
  */
 public final class Sections {
     /**
-     * The array holding the codestream.
+     * The codestream, smaller than 2 GiB.
      */
-    private final byte[] data;
-
-    /**
-     * The index of the first codestream byte in {@link #data}.
-     */
-    private final int codestreamOffset;
-
-    /**
-     * The number of codestream bytes.
-     */
-    private final int codestreamLength;
+    private final MemorySegment codestream;
 
     /**
      * The table of contents.
@@ -46,30 +38,33 @@ public final class Sections {
     private final int numGroups;
 
     /**
+     * The last reader created over each section, in logical order, or {@code null} for a section none was created
+     * over; each entry is written by the thread that decodes its section.
+     */
+    private final JxlBitReader[] readers;
+
+    /**
      * The shared reader of a single-section frame, or {@code null}.
      */
     private final JxlBitReader single;
 
     /**
-     * Creates the accessor.
+     * Constructs the accessor.
      *
-     * @param data the array holding the codestream
-     * @param codestreamOffset the index of the first codestream byte
-     * @param codestreamLength the number of codestream bytes
+     * @param codestream the codestream, smaller than 2 GiB, read in place
      * @param toc the table of contents
      * @param frame the frame header
      * @throws MediaException.Malformed if a section lies outside the codestream
      */
-    public Sections(byte[] data, int codestreamOffset, int codestreamLength, Toc toc, FrameHeader frame) {
-        this.data = data;
-        this.codestreamOffset = codestreamOffset;
-        this.codestreamLength = codestreamLength;
+    public Sections(MemorySegment codestream, Toc toc, FrameHeader frame) {
+        this.codestream = codestream;
         this.toc = toc;
         this.numLfGroups = frame.numLfGroups();
         this.numGroups = frame.numGroups();
-        if (toc.end() > codestreamLength) {
+        if (toc.end() > codestream.byteSize()) {
             throw new MediaException.Malformed("truncated JPEG XL frame");
         }
+        this.readers = new JxlBitReader[toc.sizes().length];
         this.single = toc.single() ? reader(0) : null;
     }
 
@@ -82,10 +77,12 @@ public final class Sections {
     private JxlBitReader reader(int index) {
         var offset = toc.offsets()[index];
         var size = toc.sizes()[index];
-        if (offset < 0 || offset + size > codestreamLength) {
+        if (offset < 0 || offset + size > codestream.byteSize()) {
             throw new MediaException.Malformed("truncated JPEG XL frame section");
         }
-        return new JxlBitReader(data, codestreamOffset + (int) offset, size);
+        var reader = new JxlBitReader(codestream, (int) offset, size);
+        readers[index] = reader;
+        return reader;
     }
 
     /**
@@ -134,5 +131,23 @@ public final class Sections {
      */
     public boolean isSingle() {
         return single != null;
+    }
+
+    /**
+     * Checks, after the frame is decoded, that the decode read every section to its end: that no section was left
+     * unread unless it is empty, and that past the bits read each one holds less than a byte, the padding of its last
+     * byte.
+     *
+     * @throws MediaException.Unsupported if a section holds more than the decode read
+     */
+    public void requireRead() {
+        var sizes = toc.sizes();
+        for (var i = 0; i < readers.length; i++) {
+            var reader = readers[i];
+            if (reader == null ? sizes[i] != 0 : reader.remainingBits() >= 8) {
+                throw new MediaException.Unsupported("jpeg xl section data",
+                        "JPEG XL frame section " + i + " holds data the decode does not read");
+            }
+        }
     }
 }

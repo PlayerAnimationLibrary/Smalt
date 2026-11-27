@@ -1,11 +1,13 @@
 package com.github.auties00.smalt.io;
 
 import com.github.auties00.smalt.MediaException;
+import com.github.auties00.smalt.MediaLimits;
 import com.github.auties00.smalt.internal.io.ArrayBacked;
 import com.github.auties00.smalt.internal.io.ForwardOnlySource;
 import com.github.auties00.smalt.internal.io.LocalSource;
 import com.github.auties00.smalt.internal.io.ReadAheadCache;
 import com.github.auties00.smalt.internal.io.SegmentBacked;
+import com.github.auties00.smalt.internal.io.SlicedSource;
 import com.github.auties00.smalt.internal.io.SourceReader;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -13,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -37,6 +40,7 @@ import java.util.List;
 import java.util.SplittableRandom;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -500,6 +504,63 @@ class MediaSourceKindsTest {
                     var bytes = new byte[2000];
                     source.readFully(0, bytes, 0, 2000);
                     assertTrue(Arrays.equals(data, 1000, 3000, bytes, 0, 2000));
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("returns the memory of an array, a buffer or a segment from readAll, read-only, under any byte"
+                + " limit")
+        void readAllInPlace() {
+            var data = random(23, 5000);
+            var tiny = MediaLimits.builder().maxBytes(1).build();
+            try (var arena = Arena.ofShared()) {
+                var segment = arena.allocate(data.length);
+                MemorySegment.copy(data, 0, segment, java.lang.foreign.ValueLayout.JAVA_BYTE, 0, data.length);
+                var direct = ByteBuffer.allocateDirect(data.length).put(data).position(1000).limit(3000);
+                var array = MediaSource.of(data, 1000, 2000).readAll(tiny, true);
+                var heapBuffer = MediaSource.of(ByteBuffer.wrap(data, 1000, 2000)).readAll(tiny, true);
+                var segmentBytes = MediaSource.of(segment.asSlice(1000, 2000)).readAll(tiny, true);
+                var directBytes = MediaSource.of(direct).readAll(tiny, true);
+                for (var bytes : List.of(array, heapBuffer, segmentBytes, directBytes)) {
+                    assertTrue(bytes.isReadOnly());
+                    assertEquals(2000, bytes.byteSize());
+                    assertTrue(Arrays.equals(data, 1000, 3000, bytes.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE),
+                            0, 2000));
+                }
+                // every segment aliases the memory its source was created over: a change to it shows through
+                var changed = (byte) ~data[1000];
+                data[1000] = changed;
+                segment.set(java.lang.foreign.ValueLayout.JAVA_BYTE, 1000, changed);
+                direct.put(1000, changed);
+                for (var bytes : List.of(array, heapBuffer, segmentBytes, directBytes)) {
+                    assertEquals(changed, bytes.get(java.lang.foreign.ValueLayout.JAVA_BYTE, 0));
+                }
+            }
+        }
+
+        @ParameterizedTest(name = "{0} bytes under a limit of {1}")
+        @CsvSource({"0, 1, true", "1000, 1000, true", "1000, 999, false", "5000, 1000, false",
+                "300000, 300000, true", "300000, 299999, false"})
+        @DisplayName("reads a source that does not hold its bytes into memory within the byte limit, exactly")
+        void readAllCopies(int length, long maxBytes, boolean fits) {
+            var data = random(24, length);
+            var limits = MediaLimits.builder().maxBytes(maxBytes).build();
+            List<Supplier<MediaSource>> sources = List.of(
+                    () -> MediaSource.of(new CountingStream(data, 4096), data.length),
+                    () -> MediaSource.of(new CountingStream(data, 4096), -1),
+                    () -> new SlicedSource(MediaSource.of(data), 0, -1));
+            for (var once : List.of(true, false)) {
+                for (var supplier : sources) {
+                    try (var source = supplier.get()) {
+                        if (fits) {
+                            var bytes = source.readAll(limits, once);
+                            assertTrue(bytes.isReadOnly());
+                            assertArrayEquals(data, bytes.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE));
+                        } else {
+                            assertThrows(MediaException.LimitExceeded.class, () -> source.readAll(limits, once));
+                        }
+                    }
                 }
             }
         }

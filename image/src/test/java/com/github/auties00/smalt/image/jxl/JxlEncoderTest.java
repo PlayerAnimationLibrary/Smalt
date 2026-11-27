@@ -1058,5 +1058,134 @@ class JxlEncoderTest {
             var second = JxlEncoder.encode(source, JxlEncoderOptions.defaults());
             assertArrayEquals(first, second);
         }
+
+        @Test
+        @DisplayName("writes to a sink the file it returns, bare, in a container and as an animation")
+        void sink() {
+            var source = photo(300, 260, true, 14);
+            var boxed = JxlEncoderOptions.lossless().toBuilder().container(true)
+                    .xmp("<x:xmpmeta/>".getBytes(StandardCharsets.UTF_8)).build();
+            for (var options : List.of(JxlEncoderOptions.lossless(), JxlEncoderOptions.defaults(), boxed)) {
+                var sink = com.github.auties00.smalt.io.MediaSink.memory();
+                JxlEncoder.encode(source, options, sink);
+                assertArrayEquals(JxlEncoder.encode(source, options), sink.toByteArray());
+            }
+            var returned = new JxlAnimationEncoder(64, 48);
+            var written = new JxlAnimationEncoder(64, 48);
+            for (var seed = 0; seed < 3; seed++) {
+                returned.addFrame(photo(64, 48, true, seed), Duration.ofMillis(40));
+                written.addFrame(photo(64, 48, true, seed), Duration.ofMillis(40));
+            }
+            var sink = com.github.auties00.smalt.io.MediaSink.memory();
+            written.finish(sink);
+            assertArrayEquals(returned.finish(), sink.toByteArray());
+        }
+    }
+
+    @Nested
+    @DisplayName("coding pixels held in memory")
+    class FromMemory {
+        static java.lang.foreign.MemorySegment nativeCopy(byte[] pixels) {
+            var memory = java.lang.foreign.Arena.ofAuto().allocate(pixels.length);
+            java.lang.foreign.MemorySegment.copy(pixels, 0, memory, java.lang.foreign.ValueLayout.JAVA_BYTE, 0,
+                    pixels.length);
+            return memory;
+        }
+
+        @ParameterizedTest(name = "{0}")
+        @ValueSource(strings = {"photo", "opaque", "gray", "groups"})
+        @DisplayName("codes the file of an RGBA picture of the same samples, from native and heap memory")
+        void samePicture(String name) {
+            var source = switch (name) {
+                case "photo" -> photo(40, 30, true, 15);
+                case "opaque" -> photo(40, 30, false, 16);
+                case "gray" -> gray(64, 48);
+                default -> photo(300, 260, true, 17);
+            };
+            var pixels = tight(source);
+            for (var options : List.of(JxlEncoderOptions.lossless().toBuilder().effort(9).build(),
+                    JxlEncoderOptions.defaults())) {
+                var expected = JxlEncoder.encode(source, options);
+                for (var memory : List.of(nativeCopy(pixels), java.lang.foreign.MemorySegment.ofArray(pixels))) {
+                    assertArrayEquals(expected, JxlEncoder.encode(memory, source.width(), source.height(),
+                            source.hasAlpha(), options), name + " from " + (memory.isNative() ? "native" : "heap"));
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("does not read the A samples of pixels without alpha")
+        void alphaIgnored() {
+            var source = photo(40, 30, false, 18);
+            var pixels = tight(source);
+            for (var i = 3; i < pixels.length; i += 4) {
+                pixels[i] = (byte) i;
+            }
+            assertArrayEquals(JxlEncoder.encode(source, JxlEncoderOptions.lossless()),
+                    JxlEncoder.encode(nativeCopy(pixels), 40, 30, false, JxlEncoderOptions.lossless()));
+        }
+
+        @Test
+        @DisplayName("reads the pixels from the start of a segment that starts inside its memory")
+        void slice() {
+            var source = photo(40, 30, true, 19);
+            var pixels = tight(source);
+            var padded = new byte[pixels.length + 7];
+            System.arraycopy(pixels, 0, padded, 7, pixels.length);
+            var expected = JxlEncoder.encode(source, JxlEncoderOptions.lossless());
+            for (var memory : List.of(nativeCopy(padded), java.lang.foreign.MemorySegment.ofArray(padded))) {
+                assertArrayEquals(expected, JxlEncoder.encode(memory.asSlice(7), 40, 30, true,
+                        JxlEncoderOptions.lossless()));
+            }
+        }
+
+        @Test
+        @DisplayName("codes memory of an arena confined to the calling thread")
+        void confined() {
+            var source = photo(16, 8, true, 20);
+            try (var arena = java.lang.foreign.Arena.ofConfined()) {
+                var memory = arena.allocate(4 * 16 * 8);
+                java.lang.foreign.MemorySegment.copy(tight(source), 0, memory, java.lang.foreign.ValueLayout.JAVA_BYTE,
+                        0, 4 * 16 * 8);
+                assertArrayEquals(JxlEncoder.encode(source, JxlEncoderOptions.lossless()),
+                        JxlEncoder.encode(memory, 16, 8, true, JxlEncoderOptions.lossless()));
+            }
+        }
+
+        @Test
+        @DisplayName("rejects sizes and memory it cannot read")
+        void rejects() throws InterruptedException {
+            var options = JxlEncoderOptions.lossless();
+            var memory = nativeCopy(new byte[4 * 8 * 8]);
+            assertThrows(NullPointerException.class, () -> JxlEncoder.encode(null, 8, 8, true, options));
+            assertThrows(IllegalArgumentException.class, () -> JxlEncoder.encode(memory, 0, 8, true, options));
+            assertThrows(IllegalArgumentException.class, () -> JxlEncoder.encode(memory, 8, 9, true, options));
+            assertThrows(MediaException.LimitExceeded.class, () -> JxlEncoder.encode(memory, (1 << 30) + 1, 1, true,
+                    options));
+            // Checked before the memory, which is far too short for these sides.
+            assertThrows(MediaException.LimitExceeded.class, () -> JxlEncoder.encode(memory, 1 << 16, 1 << 16, true,
+                    options));
+            var allocated = new java.util.concurrent.CompletableFuture<java.lang.foreign.MemorySegment>();
+            var done = new java.util.concurrent.CountDownLatch(1);
+            var owner = Thread.ofPlatform().start(() -> {
+                try (var arena = java.lang.foreign.Arena.ofConfined()) {
+                    allocated.complete(arena.allocate(4 * 8 * 8));
+                    done.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            try {
+                var foreign = allocated.join();
+                assertThrows(IllegalArgumentException.class, () -> JxlEncoder.encode(foreign, 8, 8, true, options));
+            } finally {
+                done.countDown();
+                owner.join();
+            }
+            var shared = java.lang.foreign.Arena.ofShared();
+            var closed = shared.allocate(4 * 8 * 8);
+            shared.close();
+            assertThrows(IllegalStateException.class, () -> JxlEncoder.encode(closed, 8, 8, true, options));
+        }
     }
 }

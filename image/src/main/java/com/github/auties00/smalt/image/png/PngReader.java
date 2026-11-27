@@ -22,6 +22,7 @@ import com.github.auties00.smalt.internal.tiff.TiffExif;
 import com.github.auties00.smalt.internal.tiff.TiffHeader;
 import com.github.auties00.smalt.io.MediaSource;
 
+import java.lang.foreign.MemorySegment;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.zip.CRC32;
@@ -57,7 +58,7 @@ import java.util.zip.CRC32;
  *   <li>{@code sBIT}, {@code bKGD} and the textual chunks other than the XMP packet are ignored.</li>
  * </ul>
  *
- * <p>Image data is served by {@link #readImageData(byte[], int, int)} from the run of consecutive
+ * <p>Image data is served in place by {@link #readImageData()} from the run of consecutive
  * {@code IDAT} chunks, or from the {@code fdAT} chunks of one APNG frame, verifying each chunk's
  * CRC when its last byte has been read and checking APNG sequence numbers.
  */
@@ -108,6 +109,11 @@ final class PngReader {
     private final boolean extractProfile;
 
     /**
+     * Whether the XMP packet is extracted.
+     */
+    private final boolean extractXmp;
+
+    /**
      * The running CRC of the current chunk.
      */
     private final CRC32 crc;
@@ -116,12 +122,6 @@ final class PngReader {
      * Scratch space for chunk headers and CRCs.
      */
     private final byte[] scratch;
-
-    /**
-     * The buffer through which unread chunk data is fed to the CRC or discarded, allocated on
-     * first use.
-     */
-    private byte[] drain;
 
     /**
      * The type of the current chunk.
@@ -304,16 +304,29 @@ final class PngReader {
     private boolean releasing;
 
     /**
+     * Whether {@link #readPrelude()} refuses a datastream that holds more than its image, set by
+     * {@link #requireExact(int)}.
+     */
+    private boolean exact;
+
+    /**
+     * The sample depth, in bits, that the samples of an exact datastream do not exceed.
+     */
+    private int exactDepth;
+
+    /**
      * Constructs a reader positioned at the start of the datastream.
      *
      * @param source the input
      * @param limits the limits bounding metadata allocations
      * @param extractProfile whether the ICC profile is decompressed
+     * @param extractXmp whether the XMP packet is read, and inflated when compressed
      */
-    PngReader(MediaSource source, MediaLimits limits, boolean extractProfile) {
+    PngReader(MediaSource source, MediaLimits limits, boolean extractProfile, boolean extractXmp) {
         this.in = new SourceReader(source);
         this.limits = limits;
         this.extractProfile = extractProfile;
+        this.extractXmp = extractXmp;
         this.crc = new CRC32();
         this.scratch = new byte[26];
         this.orientation = Orientation.NORMAL;
@@ -458,7 +471,8 @@ final class PngReader {
      * the reader at the start of the image data.
      *
      * @throws MediaException.Malformed if the datastream violates a rule described on the class
-     * @throws MediaException.Unsupported if an unknown critical chunk precedes the image data
+     * @throws MediaException.Unsupported if an unknown critical chunk precedes the image data, or, after
+     * {@link #requireExact(int)}, the datastream holds more than its image there
      */
     void readPrelude() {
         var signature = new byte[PngChunks.SIGNATURE.length];
@@ -478,9 +492,17 @@ final class PngReader {
         var data = readChunk(true);
         header = PngHeader.of(ByteArrays.u32be(data, 0), ByteArrays.u32be(data, 4),
                 data[8] & 0xFF, data[9] & 0xFF, data[10] & 0xFF, data[11] & 0xFF, data[12] & 0xFF);
+        if (exact && header.bitDepth() > exactDepth) {
+            throw new MediaException.Unsupported("png sample depth",
+                    "the PNG image has samples deeper than the " + exactDepth + " bits decoded");
+        }
         while (true) {
             if (!nextChunk()) {
                 throw new MediaException.Malformed("PNG datastream ends before its image data");
+            }
+            if (exact && chunkType != PngChunks.IDAT && chunkType != PngChunks.IHDR && chunkType != PngChunks.IEND
+                    && chunkType != PngChunks.PLTE && chunkType != PngChunks.TRNS) {
+                throw unused(chunkType);
             }
             switch (chunkType) {
                 case PngChunks.IDAT -> {
@@ -492,8 +514,20 @@ final class PngReader {
                 }
                 case PngChunks.IHDR -> throw new MediaException.Malformed("PNG datastream has a second IHDR");
                 case PngChunks.IEND -> throw new MediaException.Malformed("PNG datastream has no IDAT chunk");
-                case PngChunks.PLTE -> readPalette();
-                case PngChunks.TRNS -> readTransparency();
+                case PngChunks.PLTE -> {
+                    readPalette();
+                    // an exact palette is that of an indexed-color image, with no entry its bit depth cannot index
+                    if (exact && (palette == null || chunkLength != 3L * paletteSize)) {
+                        throw unused(chunkType);
+                    }
+                }
+                case PngChunks.TRNS -> {
+                    var applied = transparency;
+                    readTransparency();
+                    if (exact && (applied || !transparency)) {
+                        throw unused(chunkType);
+                    }
+                }
                 case PngChunks.ICCP -> readProfile();
                 case PngChunks.GAMA, PngChunks.CHRM, PngChunks.SRGB, PngChunks.CICP -> readColorChunk();
                 case PngChunks.MDCV, PngChunks.MDCV_DRAFT, PngChunks.CLLI, PngChunks.CLLI_DRAFT -> readHdrChunk();
@@ -518,6 +552,7 @@ final class PngReader {
      *
      * @return {@code true} when a chunk header was read, {@code false} at the end of the input
      * @throws MediaException.Malformed if the header is truncated or invalid
+     * @throws MediaException.Unsupported if, after {@link #requireExact(int)}, the chunk is an empty {@code IDAT}
      */
     boolean nextChunk() {
         if (chunkPending) {
@@ -539,6 +574,9 @@ final class PngReader {
         if (!PngChunks.isValidType(chunkType)) {
             throw new MediaException.Malformed("invalid PNG chunk type 0x" + Integer.toHexString(chunkType));
         }
+        if (exact && chunkType == PngChunks.IDAT && chunkLength == 0) {
+            throw new MediaException.Unsupported("png IDAT", "the PNG datastream has an empty IDAT chunk");
+        }
         chunkRemaining = chunkLength;
         chunkOpen = true;
         crc.reset();
@@ -552,6 +590,76 @@ final class PngReader {
      */
     void releaseWhileReading() {
         releasing = true;
+    }
+
+    /**
+     * Makes this reader refuse a datastream that holds more than its image, for a decode under
+     * {@link com.github.auties00.smalt.image.ImageDecoderOptions#exact()}.
+     *
+     * <p>{@link #readPrelude()} then refuses samples deeper than {@code depth} bits, a chunk other than {@code IHDR},
+     * {@code PLTE}, {@code tRNS}, {@code IDAT} and {@code IEND}, a {@code PLTE} chunk that is not the palette of an
+     * indexed-color image or holds an entry the bit depth cannot index, and a {@code tRNS} chunk the image does not
+     * apply; {@link #nextChunk()} refuses an empty {@code IDAT} chunk. {@link #requirePaletteUsed(MemorySegment)}
+     * checks the palette against the decoded pixels and {@link #requireEnd()} the end of the datastream.
+     *
+     * @param depth the sample depth, in bits, of the pixels the decode returns
+     */
+    void requireExact(int depth) {
+        exact = true;
+        exactDepth = depth;
+    }
+
+    /**
+     * Reads, once the image data is finished, the chunk after it and checks that it is an empty {@code IEND} chunk
+     * that ends the input.
+     *
+     * @throws MediaException.Malformed if the chunk is truncated or invalid, or its CRC does not match
+     * @throws MediaException.Unsupported if the datastream ends without {@code IEND}, or another chunk, a non-empty
+     * {@code IEND} chunk or more input follows the image data
+     */
+    void requireEnd() {
+        if (!nextChunk()) {
+            throw new MediaException.Unsupported("png iend", "the PNG datastream ends without IEND");
+        }
+        if (chunkType != PngChunks.IEND || chunkLength != 0) {
+            throw unused(chunkType);
+        }
+        readChunk(true);
+        if (!in.atEnd()) {
+            throw new MediaException.Unsupported("png trailing data", "the PNG datastream goes on after IEND");
+        }
+    }
+
+    /**
+     * Checks, once an exact indexed-color image is decoded, that its palette holds as many entries as the pixels have
+     * colors, so that it holds no color twice and no color that no pixel has.
+     *
+     * @param pixels the decoded image, as packed RGBA8 rows without padding
+     * @throws MediaException.Unsupported if the palette holds more entries
+     */
+    void requirePaletteUsed(MemorySegment pixels) {
+        if (palette == null) {
+            return;
+        }
+        var colors = new PngPalette();
+        var count = (long) header.width() * header.height();
+        for (var i = 0L; i < count && colors.size() < paletteSize; i++) {
+            colors.add(pixels.get(PngRowConverter.PIXEL, 4 * i));
+        }
+        if (colors.size() < paletteSize) {
+            throw unused(PngChunks.PLTE);
+        }
+    }
+
+    /**
+     * {@return the exception that refuses, in an exact datastream, a chunk the image does not use whole}
+     *
+     * @param type the packed chunk type
+     */
+    private static MediaException.Unsupported unused(int type) {
+        var name = PngChunks.name(type);
+        return new MediaException.Unsupported("png " + name,
+                "PNG chunk " + name + " holds data the image does not use");
     }
 
     /**
@@ -624,15 +732,8 @@ final class PngReader {
      * the chunk is critical or carries APNG frame data
      */
     private void finishChunk() {
-        if (chunkRemaining > 0 && drain == null) {
-            drain = new byte[8192];
-        }
-        var buffer = drain;
         while (chunkRemaining > 0) {
-            var count = (int) Math.min(chunkRemaining, buffer.length);
-            in.readFully(buffer, 0, count);
-            crc.update(buffer, 0, count);
-            chunkRemaining -= count;
+            readChunkData();
         }
         chunkOpen = false;
         if (!crcMatches() && (PngChunks.isCritical(chunkType) || chunkType == PngChunks.FDAT)) {
@@ -648,6 +749,19 @@ final class PngReader {
      */
     private boolean crcMatches() {
         return in.u32be() == crc.getValue();
+    }
+
+    /**
+     * Reads data of the current chunk in place into the CRC.
+     *
+     * @return the bytes, at least one and at most what is left of the chunk, valid until the next read
+     * @throws MediaException.Malformed if the chunk is truncated
+     */
+    private MemorySegment readChunkData() {
+        var data = in.view((int) Math.min(Integer.MAX_VALUE, chunkRemaining));
+        crc.update(data.asByteBuffer());
+        chunkRemaining -= data.byteSize();
+        return data;
     }
 
     /**
@@ -679,37 +793,34 @@ final class PngReader {
      * {@code fcTL} or {@code IEND}; an {@code IDAT} there is malformed. The chunk that ends the
      * stream is left for the next {@link #nextChunk()}.
      *
-     * @param buffer the destination
-     * @param offset the index of the first byte written
-     * @param length the maximum number of bytes to read, positive
-     * @return the number of bytes read, or {@code -1} at the end of the stream
+     * <p>The bytes are read in place, as {@link SourceReader#view(int)} reads them: they must not be written, and
+     * not read after the next call on this reader.
+     *
+     * @return the bytes, at least one, or none at the end of the stream
      * @throws MediaException.Malformed if a chunk is truncated, a CRC or sequence check fails,
      * or the chunk layout is invalid
      * @throws MediaException.Unsupported if an unknown critical chunk interrupts the stream
      */
-    int readImageData(byte[] buffer, int offset, int length) {
+    MemorySegment readImageData() {
         while (true) {
             if (dataMode == DATA_NONE) {
-                return -1;
+                return MemorySegment.NULL;
             }
             if (chunkOpen && chunkRemaining > 0) {
-                var count = (int) Math.min(length, chunkRemaining);
-                in.readFully(buffer, offset, count);
-                crc.update(buffer, offset, count);
-                chunkRemaining -= count;
+                var data = readChunkData();
                 if (releasing) {
                     ForwardOnlySource.release(in.source(), in.position());
                 }
-                return count;
+                return data;
             }
             if (!nextChunk()) {
                 dataMode = DATA_NONE;
-                return -1;
+                return MemorySegment.NULL;
             }
             if (dataMode == DATA_IDAT) {
                 if (chunkType != PngChunks.IDAT) {
                     stopBefore();
-                    return -1;
+                    return MemorySegment.NULL;
                 }
                 continue;
             }
@@ -725,7 +836,7 @@ final class PngReader {
                 }
                 case PngChunks.FCTL, PngChunks.IEND -> {
                     stopBefore();
-                    return -1;
+                    return MemorySegment.NULL;
                 }
                 case PngChunks.IDAT -> throw new MediaException.Malformed("IDAT chunk follows APNG frame data");
                 default -> skipUnknown();
@@ -763,11 +874,7 @@ final class PngReader {
      * @throws MediaException.Unsupported if an unknown critical chunk interrupts the stream
      */
     void drainImageData() {
-        if (drain == null) {
-            drain = new byte[8192];
-        }
-        var buffer = drain;
-        while (readImageData(buffer, 0, buffer.length) >= 0) {
+        while (readImageData().byteSize() > 0) {
             // discard
         }
     }
@@ -1197,10 +1304,11 @@ final class PngReader {
     /**
      * Reads an {@code iTXt} chunk and keeps the text of the first one whose keyword is
      * {@code XML:com.adobe.xmp} as the XMP packet; the text of a compressed chunk is inflated.
-     * A chunk that is corrupt or larger than the metadata bound is skipped.
+     * A chunk that is corrupt or larger than the metadata bound is skipped, as is every chunk when the
+     * XMP packet is not extracted.
      */
     private void readText() {
-        if (xmp != null || chunkLength > Math.min(MAX_METADATA_CHUNK, limits.maxBytes())) {
+        if (!extractXmp || xmp != null || chunkLength > Math.min(MAX_METADATA_CHUNK, limits.maxBytes())) {
             skipChunk();
             return;
         }

@@ -9,7 +9,11 @@ import com.github.auties00.smalt.image.DecodedImage;
 import com.github.auties00.smalt.image.ImageDecoderOptions;
 import com.github.auties00.smalt.image.ImageFormat;
 import com.github.auties00.smalt.image.ImageInfo;
+import com.github.auties00.smalt.image.DecodedPixels;
 import com.github.auties00.smalt.image.Orientation;
+import com.github.auties00.smalt.image.Picture;
+import com.github.auties00.smalt.image.PixelTarget;
+import com.github.auties00.smalt.image.color.ColorProfile;
 import com.github.auties00.smalt.image.jxl.internal.JxlAnimationReader;
 import com.github.auties00.smalt.image.jxl.internal.JxlCodestream;
 import com.github.auties00.smalt.image.jxl.internal.JxlOutput;
@@ -20,13 +24,15 @@ import com.github.auties00.smalt.image.jxl.internal.header.ExtraChannelInfo;
 import com.github.auties00.smalt.image.jxl.internal.jpeg.JpegReconstructor;
 import com.github.auties00.smalt.image.jxl.internal.render.FrameImage;
 import com.github.auties00.smalt.image.ops.ImageOps;
-import com.github.auties00.smalt.internal.io.SourceBytes;
+import com.github.auties00.smalt.image.ops.Region;
+import com.github.auties00.smalt.internal.io.SharedSegments;
 import com.github.auties00.smalt.internal.limits.Guards;
 import com.github.auties00.smalt.internal.region.ImageRegions;
 import com.github.auties00.smalt.internal.limits.LimitChecks;
 import com.github.auties00.smalt.internal.task.ParallelBands;
 import com.github.auties00.smalt.io.MediaSource;
 
+import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -63,7 +69,8 @@ import java.util.function.Supplier;
  * quantized as the RGBA output is. {@link #decodeFloat(MediaSource, ImageDecoderOptions)} returns every
  * channel at full precision, as separate planes. Pixels are not oriented: {@link DecodedImage#orientation()} is
  * the codestream's orientation. The EXIF block is the payload of the container's {@code Exif} box, decompressed
- * when the box is stored Brotli-compressed in a {@code brob} box; {@link #readBoxes(MediaSource)} lists every
+ * when the box is stored Brotli-compressed in a {@code brob} box; an EXIF block or XMP packet whose Brotli stream is
+ * corrupt, or whose payload exceeds 32 MiB or the byte limit, is left out. {@link #readBoxes(MediaSource)} lists every
  * box, compressed ones decompressed.
  *
  * <p>Spot color channels are composited into the color channels of the RGBA pictures that
@@ -75,8 +82,10 @@ import java.util.function.Supplier;
  * apart, uncomposited. An XYB image whose original color space is an embedded ICC profile is converted to that
  * profile, gray or RGB, when Smalt can apply it, and to sRGB otherwise.
  *
- * <p>Every size the file declares is checked against the {@link MediaLimits} of the options
- * before the corresponding allocation, and malformed input raises
+ * <p>Every size the file declares, of the image and of each frame, is checked against the {@link MediaLimits} of the
+ * options before the corresponding allocation, and a decode reads at most four times {@link MediaLimits#maxFrames()}
+ * plus 16 frames, displayed or not, from the start of the file, failing with {@link MediaException.LimitExceeded}
+ * when it would need more. Malformed input raises
  * {@link MediaException.Malformed}. Groups of a frame decode in parallel on the shared threads
  * {@link com.github.auties00.smalt.MediaRuntime MediaRuntime} describes; the pixels do not depend
  * on the thread count. Under the reduced-size hint of {@link ImageDecoderOptions}, {@code decode} may return the
@@ -99,21 +108,21 @@ public final class JxlDecoder {
      *
      * <p>The size is the stored size; the frame count is the number of displayed frames, found by
      * reading every frame header; an image is animated when it has an animation header and more
-     * than one displayed frame. The file is read whole, so a file larger than the
-     * {@link MediaLimits#maxBytes() byte limit} of {@link MediaLimits#DEFAULT} cannot be probed; no
-     * other limit applies.
+     * than one displayed frame. A file the source does not hold in memory is read whole, so one larger than the
+     * {@link MediaLimits#maxBytes() byte limit} of {@link MediaLimits#DEFAULT} cannot be probed, nor can a file of
+     * 2 GiB or more; no other limit applies.
      *
      * @param source the file
      * @return the summary
      * @throws MediaException.Malformed if the headers are invalid or truncated
-     * @throws MediaException.LimitExceeded if the file exceeds the default byte limit or probing runs
-     * out of memory
+     * @throws MediaException.LimitExceeded if a file read into memory exceeds the default byte limit, the file is
+     * 2 GiB or larger, or probing runs out of memory
      * @throws MediaException.Io if reading the source fails
      */
     public static ImageInfo probe(MediaSource source) {
         Objects.requireNonNull(source, "source");
         return run(() -> {
-            var data = SourceBytes.readAll(source, MediaLimits.DEFAULT, false);
+            var data = source.readAll(MediaLimits.DEFAULT, false);
             var codestream = JxlCodestream.open(data, LimitChecks.UNLIMITED);
             var header = codestream.header();
             var frames = JxlAnimationReader.countKeyframes(codestream, LimitChecks.UNLIMITED);
@@ -129,8 +138,8 @@ public final class JxlDecoder {
      * @return the decoded image
      * @throws MediaException.Malformed if the file is invalid, corrupt or truncated
      * @throws MediaException.Unsupported if a CMYK profile cannot be applied
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits or decoding runs
-     * out of memory
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
      * @see #decode(MediaSource, ImageDecoderOptions)
      */
@@ -141,7 +150,9 @@ public final class JxlDecoder {
     /**
      * Decodes a still image, or the first displayed frame of an animation, composited.
      *
-     * <p>Under a reduced-size hint ({@link ImageDecoderOptions#minWidth()}), the decoder picks the smallest of
+     * <p>Under a reduced-size hint ({@link ImageDecoderOptions#minWidth()}) and without
+     * {@link ImageDecoderOptions#exact()} or {@link ImageDecoderOptions#boundedWork()}, the decoder picks the
+     * smallest of
      * these renditions that is at least as large as the hint and smaller than the image: the preview frame, at
      * its own size; and the first displayed frame reduced by 2, 4 or 8, each dimension rounded up, when that frame
      * replaces the whole canvas and only LF and reference-only frames come before it. A reduction by 8 needs no
@@ -156,30 +167,30 @@ public final class JxlDecoder {
      *
      * @param source the file
      * @param options the limits, the bit depth choice, the channel choice, the sRGB conversion, the reduced-size
-     * hint and the region (cut out of the whole image, decoded at the size the hint scaled to the image
-     * selects)
+     * hint, the region (cut out of the whole image, decoded at the size the hint scaled to the image
+     * selects) and the exact and bounded-work choices
      * @return the decoded image with its orientation, color profile, EXIF block and XMP packet (the
      * {@code xml } box of the container); its source size is the full size even when the picture is reduced
      * @throws IllegalArgumentException if the region does not lie inside the image
      * @throws MediaException.Malformed if the file is invalid, corrupt or truncated
-     * @throws MediaException.Unsupported if a CMYK profile cannot be applied
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits or decoding runs
-     * out of memory
+     * @throws MediaException.Unsupported if a CMYK profile cannot be applied, or the options ask for an exact file and
+     * the file holds more than its image, or for bounded work and the image is coded otherwise than the lossless
+     * encoder codes one
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
      */
     public static DecodedImage decode(MediaSource source, ImageDecoderOptions options) {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(options, "options");
         var region = options.region().orElse(null);
+        var depth = options.highBitDepth() ? 16 : 8;
         if (region == null) {
-            return run(() -> {
-                var limits = options.limits();
-                return decodeImage(JxlCodestream.open(SourceBytes.readAll(source, limits, true), limits), options);
-            });
+            return run(() -> decodeImage(JxlCodestream.open(source.readAll(options.limits(), true), options, depth),
+                    options));
         }
         var image = run(() -> {
-            var limits = options.limits();
-            var codestream = JxlCodestream.open(SourceBytes.readAll(source, limits, true), limits);
+            var codestream = JxlCodestream.open(source.readAll(options.limits(), true), options, depth);
             var header = codestream.header();
             ImageRegions.check(region, header.width(), header.height());
             var whole = ImageRegions.scaledHint(options.toBuilder().wholeImage().build(), region, header.width(),
@@ -190,14 +201,121 @@ public final class JxlDecoder {
     }
 
     /**
+     * Decodes a JPEG XL image into caller memory under the {@link ImageDecoderOptions#defaults()}.
+     *
+     * @param source the file
+     * @param target the memory the pixels are written into
+     * @return the size of the pixels written and the description of the image, without its EXIF and XMP metadata,
+     * which are not read
+     * @throws NullPointerException if the target returns {@code null}
+     * @throws IllegalArgumentException if the memory the target returns is read-only, too short or confined to one
+     * thread
+     * @throws IllegalStateException if the arena of the memory the target returns is already closed when the target
+     * returns it
+     * @throws MediaException.Malformed if the file is invalid, corrupt or truncated
+     * @throws MediaException.Unsupported if a CMYK profile cannot be applied
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
+     * @throws MediaException.Io if reading the source fails
+     * @see #decodeInto(MediaSource, ImageDecoderOptions, PixelTarget)
+     */
+    public static DecodedPixels decodeInto(MediaSource source, PixelTarget target) {
+        return decodeInto(source, ImageDecoderOptions.defaults(), target);
+    }
+
+    /**
+     * Decodes a still image, or the first displayed frame of an animation, composited, into caller memory as 8-bit
+     * RGBA, without allocating a picture.
+     *
+     * <p>The pixels written are, byte for byte, those of the
+     * {@link com.github.auties00.smalt.image.RgbaPicture RgbaPicture} that
+     * {@link #decode(MediaSource, ImageDecoderOptions)} returns under the same options with
+     * {@link ImageDecoderOptions#highBitDepth()} and {@link ImageDecoderOptions#keepChannels()} unset: the same
+     * rendition under a reduced-size hint and the same region, laid out as {@link PixelTarget} describes. The target
+     * is asked for memory once, on the calling thread, when the size of those pixels is known; when decoding fails
+     * before, it is not asked. An exception the target throws propagates unchanged. When writing fails, the content
+     * of the memory is unspecified.
+     *
+     * @apiNote A conversion to sRGB builds a picture of its own, so {@link #decode(MediaSource, ImageDecoderOptions)}
+     * offers it instead.
+     * @param source the file
+     * @param options the limits, the reduced-size hint, the region and the exact and bounded-work choices; the bit
+     * depth and channel choices are ignored
+     * @param target the memory the pixels are written into
+     * @return the size of the pixels written and the description of the image, without its EXIF and XMP metadata,
+     * which are not read
+     * @throws NullPointerException if the target returns {@code null}
+     * @throws IllegalArgumentException if the options ask for a conversion to sRGB, the region does not lie inside
+     * the image, or the memory the target returns is read-only, too short or confined to one thread
+     * @throws IllegalStateException if the arena of the memory the target returns is already closed when the target
+     * returns it
+     * @throws MediaException.Malformed if the file is invalid, corrupt or truncated
+     * @throws MediaException.Unsupported if a CMYK profile cannot be applied, or the options ask for an exact file and
+     * the file holds more than its image, or for bounded work and the image is coded otherwise than the lossless
+     * encoder codes one
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
+     * @throws MediaException.Io if reading the source fails
+     */
+    public static DecodedPixels decodeInto(MediaSource source, ImageDecoderOptions options, PixelTarget target) {
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(target, "target");
+        if (options.convertToSrgb()) {
+            throw new IllegalArgumentException("decodeInto does not convert to sRGB: decode converts into a picture");
+        }
+        var region = options.region().orElse(null);
+        try (var _ = ParallelBands.operation()) {
+            var decoded = run(() -> {
+                var codestream = JxlCodestream.open(source.readAll(options.limits(), true), options, 8);
+                var header = codestream.header();
+                var whole = options;
+                if (region != null) {
+                    ImageRegions.check(region, header.width(), header.height());
+                    whole = ImageRegions.scaledHint(options.toBuilder().wholeImage().build(), region, header.width(),
+                            header.height());
+                }
+                codestream.setRenderSpotColors(true);
+                var canvas = canvas(codestream, whole);
+                return new Decoded(codestream, JxlOutput.convert(canvas, header, codestream.icc()));
+            });
+            var header = decoded.codestream().header();
+            var conversion = decoded.conversion();
+            var pixels = conversion.pixels();
+            var window = region == null ? new Region(0, 0, pixels.width(), pixels.height())
+                    : ImageRegions.map(region, header.width(), header.height(), pixels.width(), pixels.height());
+            var memory = SharedSegments.requireTarget(target.pixels(window.width(), window.height()), window.width(),
+                    window.height());
+            // only running out of memory or stack is translated, so an arena closed during the write still fails
+            // with IllegalStateException
+            Guards.bounded("JPEG XL file", () -> {
+                pixels.writeRgba8(window, memory);
+                return null;
+            });
+            return new DecodedPixels(window.width(), window.height(), pixels.hasAlpha(), ImageFormat.JXL,
+                    Orientation.ofExif(header.orientation()), header.width(), header.height(), conversion.icc(),
+                    conversion.profile(), Optional.empty());
+        }
+    }
+
+    /**
+     * Holds a codestream with the conversion of its displayed canvas that {@code decodeInto} writes.
+     *
+     * @param codestream the codestream, for its header
+     * @param conversion the conversion, not yet written
+     */
+    private record Decoded(JxlCodestream codestream, JxlOutput.Conversion conversion) {
+    }
+
+    /**
      * Decodes the preview frame of a JPEG XL image under the {@link ImageDecoderOptions#defaults()}.
      *
      * @param source the file
      * @return the preview, or empty when the file has none
      * @throws MediaException.Malformed if the file or its preview frame is invalid, corrupt or truncated
      * @throws MediaException.Unsupported if a CMYK profile cannot be applied
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits or decoding runs
-     * out of memory
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
      * @see #decodePreview(MediaSource, ImageDecoderOptions)
      */
@@ -218,8 +336,8 @@ public final class JxlDecoder {
      * @return the preview, whose source size is the size of the full image, or empty when the file has none
      * @throws MediaException.Malformed if the file or its preview frame is invalid, corrupt or truncated
      * @throws MediaException.Unsupported if a CMYK profile cannot be applied
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits or decoding runs
-     * out of memory
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
      */
     public static Optional<DecodedImage> decodePreview(MediaSource source, ImageDecoderOptions options) {
@@ -227,7 +345,7 @@ public final class JxlDecoder {
         Objects.requireNonNull(options, "options");
         return run(() -> {
             var limits = options.limits();
-            var codestream = JxlCodestream.open(SourceBytes.readAll(source, limits, true), limits);
+            var codestream = JxlCodestream.open(source.readAll(limits, true), limits);
             if (!codestream.hasPreview()) {
                 return Optional.empty();
             }
@@ -244,8 +362,8 @@ public final class JxlDecoder {
      * @throws MediaException.Malformed if the file, its {@code jhgm} box or the gain map codestream is invalid,
      * corrupt or truncated
      * @throws MediaException.Unsupported if a CMYK profile of the gain map cannot be applied
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits or decoding runs
-     * out of memory
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
      * @see #decodeGainMap(MediaSource, ImageDecoderOptions)
      */
@@ -265,9 +383,11 @@ public final class JxlDecoder {
      * @return the gain map, or empty when the file has no {@code jhgm} box
      * @throws MediaException.Malformed if the file, its {@code jhgm} box or the gain map codestream is invalid,
      * corrupt or truncated
-     * @throws MediaException.Unsupported if a CMYK profile of the gain map cannot be applied
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits or decoding runs
-     * out of memory
+     * @throws MediaException.Unsupported if a CMYK profile of the gain map cannot be applied, or the options ask for
+     * an exact file and the gain map codestream holds more than its image, or for bounded work and the gain map is
+     * coded otherwise than the lossless encoder codes an image
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
      */
     public static Optional<JxlGainMap> decodeGainMap(MediaSource source, ImageDecoderOptions options) {
@@ -275,7 +395,7 @@ public final class JxlDecoder {
         Objects.requireNonNull(options, "options");
         return run(() -> {
             var limits = options.limits();
-            var container = JxlContainer.parse(SourceBytes.readAll(source, limits, true), limits);
+            var container = JxlContainer.parse(source.readAll(limits, true), limits);
             var box = container.box("jhgm");
             if (box == null) {
                 return Optional.empty();
@@ -285,7 +405,8 @@ public final class JxlDecoder {
             if (codestream.length < 2 || (codestream[0] & 0xFF) != 0xFF || codestream[1] != 0x0A) {
                 throw new MediaException.Malformed("the JPEG XL gain map is not a bare codestream");
             }
-            var image = decodeImage(JxlCodestream.open(codestream, limits), options);
+            var image = decodeImage(JxlCodestream.open(MemorySegment.ofArray(codestream), options,
+                    options.highBitDepth() ? 16 : 8), options);
             return Optional.of(new JxlGainMap(bundle.version(), bundle.metadata(),
                     Optional.ofNullable(alternateIcc(bundle)), codestream, image));
         });
@@ -319,7 +440,8 @@ public final class JxlDecoder {
      * @param source the file
      * @return the boxes in file order
      * @throws MediaException.Malformed if the box structure is invalid or a {@code brob} box is corrupt
-     * @throws MediaException.LimitExceeded if the file or a decompressed box exceeds the default byte limit
+     * @throws MediaException.LimitExceeded if a file read into memory or a decompressed box exceeds the default
+     * byte limit, or the file is 2 GiB or larger
      * @throws MediaException.Io if reading the source fails
      * @see #readBoxes(MediaSource, ImageDecoderOptions)
      */
@@ -339,7 +461,8 @@ public final class JxlDecoder {
      * @param options the limits; the other options are ignored
      * @return the boxes in file order
      * @throws MediaException.Malformed if the box structure is invalid or a {@code brob} box is corrupt
-     * @throws MediaException.LimitExceeded if the file or a decompressed box exceeds the byte limit
+     * @throws MediaException.LimitExceeded if a file read into memory or a decompressed box exceeds the byte limit,
+     * or the file is 2 GiB or larger
      * @throws MediaException.Io if reading the source fails
      */
     public static List<JxlBox> readBoxes(MediaSource source, ImageDecoderOptions options) {
@@ -347,7 +470,7 @@ public final class JxlDecoder {
         Objects.requireNonNull(options, "options");
         return run(() -> {
             var limits = options.limits();
-            var container = JxlContainer.parse(SourceBytes.readAll(source, limits, true), limits);
+            var container = JxlContainer.parse(source.readAll(limits, true), limits);
             var boxes = new ArrayList<JxlBox>();
             for (var box : container.boxes()) {
                 boxes.add(new JxlBox(box.type(), box.content(limits), box.compressed()));
@@ -366,18 +489,30 @@ public final class JxlDecoder {
      */
     private static DecodedImage decodeImage(JxlCodestream codestream, ImageDecoderOptions options) {
         codestream.setRenderSpotColors(!keepsChannels(options));
-        FrameImage canvas = null;
-        if (options.minWidth() > 0 || options.minHeight() > 0) {
-            canvas = reducedCanvas(codestream, options);
-        }
-        if (canvas == null) {
-            var keyframe = codestream.nextKeyframe();
-            if (keyframe == null) {
-                throw new MediaException.Malformed("JPEG XL file without a displayed frame");
+        return image(codestream, canvas(codestream, options), options);
+    }
+
+    /**
+     * Decodes the canvas of the first displayed frame, or of a smaller rendition under a reduced-size hint, as
+     * {@link #decode(MediaSource, ImageDecoderOptions)} describes.
+     *
+     * @param codestream the codestream, positioned at its first frame
+     * @param options the decoding options
+     * @return the canvas, in the output color space
+     */
+    private static FrameImage canvas(JxlCodestream codestream, ImageDecoderOptions options) {
+        // an exact decode reads the whole frame, which a reduced one does not, and only the full decode is bounded
+        if (!options.exact() && !options.boundedWork() && (options.minWidth() > 0 || options.minHeight() > 0)) {
+            var reduced = reducedCanvas(codestream, options);
+            if (reduced != null) {
+                return reduced;
             }
-            canvas = keyframe.canvas();
         }
-        return image(codestream, canvas, options);
+        var keyframe = codestream.nextKeyframe();
+        if (keyframe == null) {
+            throw new MediaException.Malformed("JPEG XL file without a displayed frame");
+        }
+        return keyframe.canvas();
     }
 
     /**
@@ -436,22 +571,33 @@ public final class JxlDecoder {
      * @return the decoded image
      */
     private static DecodedImage image(JxlCodestream codestream, FrameImage canvas, ImageDecoderOptions options) {
-        var header = codestream.header();
-        var container = codestream.container();
-        var orientation = Orientation.ofExif(header.orientation());
         if (keepsChannels(options)) {
-            var channels = JxlOutput.toChannels(canvas, header, codestream.icc(), options.highBitDepth());
+            var channels = JxlOutput.toChannels(canvas, codestream.header(), codestream.icc(), options.highBitDepth());
             if (channels != null) {
-                return new DecodedImage(channels.picture(), ImageFormat.JXL, orientation, header.width(),
-                        header.height(), channels.icc(), Optional.ofNullable(container.exif()),
-                        Optional.ofNullable(container.xmp()), channels.profile());
+                return image(codestream, channels.picture(), channels.icc(), channels.profile());
             }
         }
-        var output = JxlOutput.toPicture(canvas, header, codestream.icc(), options.highBitDepth());
-        var image = new DecodedImage(output.picture(), ImageFormat.JXL, orientation, header.width(), header.height(),
-                output.icc(), Optional.ofNullable(container.exif()), Optional.ofNullable(container.xmp()),
-                output.profile());
+        var output = JxlOutput.toPicture(canvas, codestream.header(), codestream.icc(), options.highBitDepth());
+        var image = image(codestream, output.picture(), output.icc(), output.profile());
         return options.convertToSrgb() ? ImageOps.toSrgb(image) : image;
+    }
+
+    /**
+     * Returns the decoded image of a picture with the metadata of the codestream it comes from.
+     *
+     * @param codestream the codestream whose orientation, size, EXIF block and XMP packet the image carries
+     * @param picture the pixels of the image
+     * @param icc the ICC profile describing the picture
+     * @param profile the parsed profile, when Smalt can parse it
+     * @return the decoded image
+     */
+    private static DecodedImage image(JxlCodestream codestream, Picture picture, Optional<byte[]> icc,
+                                      Optional<ColorProfile> profile) {
+        var header = codestream.header();
+        var container = codestream.container();
+        return new DecodedImage(picture, ImageFormat.JXL, Orientation.ofExif(header.orientation()), header.width(),
+                header.height(), icc, Optional.ofNullable(container.exif()), Optional.ofNullable(container.xmp()),
+                profile);
     }
 
     /**
@@ -461,8 +607,8 @@ public final class JxlDecoder {
      * @param source the file
      * @return the planes of every channel
      * @throws MediaException.Malformed if the file is invalid, corrupt or truncated
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits or decoding runs
-     * out of memory
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
      * @see #decodeFloat(MediaSource, ImageDecoderOptions)
      */
@@ -480,8 +626,8 @@ public final class JxlDecoder {
      * @param options the limits; the other options are ignored
      * @return the planes of every channel
      * @throws MediaException.Malformed if the file is invalid, corrupt or truncated
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits or decoding runs
-     * out of memory
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, the
+     * file is 2 GiB or larger, or decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
      */
     public static JxlFloatImage decodeFloat(MediaSource source, ImageDecoderOptions options) {
@@ -489,7 +635,7 @@ public final class JxlDecoder {
         Objects.requireNonNull(options, "options");
         return run(() -> {
             var limits = options.limits();
-            var codestream = JxlCodestream.open(SourceBytes.readAll(source, limits, true), limits);
+            var codestream = JxlCodestream.open(source.readAll(limits, true), limits);
             var keyframe = codestream.nextKeyframe();
             if (keyframe == null) {
                 throw new MediaException.Malformed("JPEG XL file without a displayed frame");
@@ -510,10 +656,12 @@ public final class JxlDecoder {
     /**
      * Opens a JPEG XL image as an animation under the {@link ImageDecoderOptions#defaults()}.
      *
-     * @param source the file, read whole when the reader opens
+     * @param source the file, read whole when the reader opens, except that the bytes of a source that holds them
+     * in memory are read in place and must stay unchanged, and their memory alive, until the reader is closed
      * @return the reader; closing it does not close {@code source}
      * @throws MediaException.Malformed if the headers are invalid or truncated
-     * @throws MediaException.LimitExceeded if the canvas or the frame count exceeds the limits
+     * @throws MediaException.LimitExceeded if the canvas, the frame count or a file read into memory exceeds the
+     * limits, or the file is 2 GiB or larger
      * @throws MediaException.Io if reading the source fails
      * @see #openAnimation(MediaSource, ImageDecoderOptions)
      */
@@ -530,11 +678,13 @@ public final class JxlDecoder {
      * or, when seeking forwards, goes on from the current frame. Spot colors are composited as {@code decode}
      * composites them.
      *
-     * @param source the file, read whole when the reader opens
+     * @param source the file, read whole when the reader opens, except that the bytes of a source that holds them
+     * in memory are read in place and must stay unchanged, and their memory alive, until the reader is closed
      * @param options the limits; the reduced-size hint is ignored
      * @return the reader; closing it does not close {@code source}
      * @throws MediaException.Malformed if the headers are invalid or truncated
-     * @throws MediaException.LimitExceeded if the canvas or the frame count exceeds the limits
+     * @throws MediaException.LimitExceeded if the canvas, the frame count or a file read into memory exceeds the
+     * limits, or the file is 2 GiB or larger
      * @throws MediaException.Io if reading the source fails
      */
     public static AnimationReader openAnimation(MediaSource source, ImageDecoderOptions options) {
@@ -542,7 +692,7 @@ public final class JxlDecoder {
         Objects.requireNonNull(options, "options");
         return run(() -> {
             var limits = options.limits();
-            var data = SourceBytes.readAll(source, limits, true);
+            var data = source.readAll(limits, true);
             var count = JxlAnimationReader.countKeyframes(JxlCodestream.open(data, limits), limits);
             var codestream = JxlCodestream.open(data, limits);
             codestream.setRenderSpotColors(true);
@@ -562,7 +712,8 @@ public final class JxlDecoder {
      * @param source the file
      * @return the original JPEG file, or empty when the file is not a recompressed JPEG
      * @throws MediaException.Malformed if the file or its reconstruction data is invalid
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, or the
+     * file is 2 GiB or larger
      * @throws MediaException.Io if reading the source fails
      * @see #reconstructJpeg(MediaSource, ImageDecoderOptions)
      */
@@ -580,7 +731,8 @@ public final class JxlDecoder {
      * @param options the limits; the other options are ignored
      * @return the original JPEG file, or empty when the file is not a recompressed JPEG
      * @throws MediaException.Malformed if the file or its reconstruction data is invalid
-     * @throws MediaException.LimitExceeded if a declared size exceeds the limits
+     * @throws MediaException.LimitExceeded if a declared size or a file read into memory exceeds the limits, or the
+     * file is 2 GiB or larger
      * @throws MediaException.Io if reading the source fails
      */
     public static Optional<byte[]> reconstructJpeg(MediaSource source, ImageDecoderOptions options) {
@@ -588,7 +740,7 @@ public final class JxlDecoder {
         Objects.requireNonNull(options, "options");
         return run(() -> {
             var limits = options.limits();
-            var codestream = JxlCodestream.open(SourceBytes.readAll(source, limits, true), limits);
+            var codestream = JxlCodestream.open(source.readAll(limits, true), limits);
             if (codestream.container().jbrd() == null) {
                 return Optional.empty();
             }

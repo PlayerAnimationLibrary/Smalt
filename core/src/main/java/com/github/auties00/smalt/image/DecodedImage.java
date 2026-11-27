@@ -223,7 +223,7 @@ public record DecodedImage(Picture picture, ImageFormat format, Orientation orie
      * @param second the other array, or empty
      * @return whether both are empty or both hold arrays of equal content
      */
-    private static boolean sameBytes(Optional<byte[]> first, Optional<byte[]> second) {
+    static boolean sameBytes(Optional<byte[]> first, Optional<byte[]> second) {
         if (first.isEmpty() || second.isEmpty()) {
             return first.isEmpty() && second.isEmpty();
         }

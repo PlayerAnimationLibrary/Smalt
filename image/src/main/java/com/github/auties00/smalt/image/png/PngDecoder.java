@@ -5,20 +5,24 @@ import com.github.auties00.smalt.MediaLimits;
 import com.github.auties00.smalt.image.AnimationFrame;
 import com.github.auties00.smalt.image.AnimationReader;
 import com.github.auties00.smalt.image.DecodedImage;
+import com.github.auties00.smalt.image.DecodedPixels;
 import com.github.auties00.smalt.image.ImageDecoderOptions;
 import com.github.auties00.smalt.image.ImageFormat;
 import com.github.auties00.smalt.image.ImageInfo;
 import com.github.auties00.smalt.image.Picture;
+import com.github.auties00.smalt.image.PixelTarget;
 import com.github.auties00.smalt.image.Rgba16Picture;
 import com.github.auties00.smalt.image.RgbaPicture;
 import com.github.auties00.smalt.image.ops.ImageOps;
 import com.github.auties00.smalt.internal.anim.SeekableAnimationReader;
+import com.github.auties00.smalt.internal.io.SharedSegments;
 import com.github.auties00.smalt.internal.limits.Guards;
 import com.github.auties00.smalt.internal.region.ImageRegions;
 import com.github.auties00.smalt.internal.limits.LimitChecks;
 import com.github.auties00.smalt.internal.task.ParallelBands;
 import com.github.auties00.smalt.io.MediaSource;
 
+import java.lang.foreign.MemorySegment;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -62,6 +66,10 @@ import java.util.Optional;
  * {@link #decode(MediaSource, ImageDecoderOptions)} reads only those of a datastream without
  * animation frames, and only to find an XMP packet not found before the image data; a missing
  * {@code IEND} or a corrupt chunk there is tolerated.
+ * {@link #decodeInto(MediaSource, ImageDecoderOptions, PixelTarget)} reads none of them, and neither it nor
+ * {@link #probe(MediaSource)} reads or inflates the XMP packet. Under {@link ImageDecoderOptions#exact()}, both
+ * {@code decode} and {@code decodeInto} read the datastream to its end and refuse one that holds more than its image,
+ * as the option describes.
  *
  * <p>This class is thread-safe.
  */
@@ -94,7 +102,7 @@ public final class PngDecoder {
         Objects.requireNonNull(source, "source");
         try (var _ = ParallelBands.operation()) {
             return Guards.malformed("PNG datastream", () -> {
-                var reader = new PngReader(source, MediaLimits.DEFAULT, false);
+                var reader = new PngReader(source, MediaLimits.DEFAULT, false, false);
                 reader.readPrelude();
                 var header = reader.header();
                 var frames = reader.animated() ? reader.animationFrames() : 1;
@@ -131,12 +139,13 @@ public final class PngDecoder {
      * {@link ImageDecoderOptions#highBitDepth()} set it is an {@link Rgba16Picture} instead.
      *
      * @param source the input, read from offset zero
-     * @param options the limits, the region (cut out of the whole image) and the bit depth choice; the size hint
-     * is ignored
+     * @param options the limits, the region (cut out of the whole image), the bit depth choice and the exact choice;
+     * the size hint is ignored
      * @return the decoded image
      * @throws IllegalArgumentException if the region does not lie inside the image
      * @throws MediaException.Malformed if the datastream is invalid, truncated or corrupt
-     * @throws MediaException.Unsupported if an unknown critical chunk precedes the image data
+     * @throws MediaException.Unsupported if an unknown critical chunk precedes the image data, or the options ask for
+     * an exact datastream and it holds more than its image
      * @throws MediaException.LimitExceeded if the image exceeds the limits of {@code options} or
      * decoding runs out of memory
      * @throws MediaException.Io if reading the source fails
@@ -158,8 +167,11 @@ public final class PngDecoder {
         try (var _ = ParallelBands.operation()) {
             return Guards.malformed("PNG datastream", () -> {
                 var limits = options.limits();
-                var reader = new PngReader(source, limits, true);
+                var reader = new PngReader(source, limits, true, true);
                 reader.releaseWhileReading();
+                if (options.exact()) {
+                    reader.requireExact(options.highBitDepth() ? 16 : 8);
+                }
                 reader.readPrelude();
                 var header = reader.header();
                 var width = header.width();
@@ -167,28 +179,137 @@ public final class PngDecoder {
                 LimitChecks.checkPicture(limits, width, height);
                 var converter = PngRowConverter.of(header, reader.palette(), reader.paletteSize(), reader.transparencyKey());
                 Picture picture;
-                if (options.highBitDepth() && header.bitDepth() == 16) {
-                    LimitChecks.checkAllocation(limits, (long) width * height * 8);
-                    var wide = Rgba16Picture.allocate(width, height, reader.hasAlpha());
-                    try (var pixels = new PngPixelDecoder(header, converter, PngFilterKernel.INSTANCE)) {
+                try (var pixels = new PngPixelDecoder(header, converter, PngFilterKernel.INSTANCE)) {
+                    if (options.highBitDepth() && header.bitDepth() == 16) {
+                        LimitChecks.checkAllocation(limits, (long) width * height * 8);
+                        var wide = Rgba16Picture.allocate(width, height, reader.hasAlpha());
                         pixels.decodeWide(reader, width, height, wide.pixels(), 0, width * 4);
-                    }
-                    picture = wide;
-                } else {
-                    LimitChecks.checkAllocation(limits, (long) width * height * 4);
-                    var rgba = RgbaPicture.allocate(width, height, reader.hasAlpha());
-                    try (var pixels = new PngPixelDecoder(header, converter, PngFilterKernel.INSTANCE)) {
+                        picture = wide;
+                    } else {
+                        LimitChecks.checkAllocation(limits, (long) width * height * 4);
+                        var rgba = RgbaPicture.allocate(width, height, reader.hasAlpha());
                         pixels.decode(reader, width, height, rgba.pixels(), 0, width * 4);
+                        if (options.exact()) {
+                            reader.requirePaletteUsed(MemorySegment.ofArray(rgba.pixels()));
+                        }
+                        picture = rgba;
                     }
-                    picture = rgba;
+                    if (options.exact()) {
+                        pixels.requireEnd(reader);
+                    }
                 }
                 reader.finishImageData();
-                reader.readTrailingMetadata();
+                if (options.exact()) {
+                    reader.requireEnd();
+                } else {
+                    reader.readTrailingMetadata();
+                }
                 var image = new DecodedImage(picture, ImageFormat.PNG, reader.orientation(), width, height,
                         Optional.ofNullable(reader.iccProfile()), Optional.ofNullable(reader.exif()),
                         Optional.ofNullable(reader.xmp()), Optional.ofNullable(reader.colorProfile()),
                         Optional.ofNullable(reader.density()));
                 return options.convertToSrgb() ? ImageOps.toSrgb(image) : image;
+            });
+        }
+    }
+
+    /**
+     * Decodes a PNG image into caller memory under the {@link ImageDecoderOptions#defaults()}.
+     *
+     * @param source the input
+     * @param target the memory the pixels are written into
+     * @return the size of the pixels written and the description of the image, without its EXIF and XMP metadata,
+     * which are not kept
+     * @throws NullPointerException if the target returns {@code null}
+     * @throws IllegalArgumentException if the memory the target returns is read-only, too short or confined to one
+     * thread
+     * @throws IllegalStateException if the arena of the memory the target returns is already closed when the target
+     * returns it
+     * @throws MediaException.Malformed if the datastream is invalid, truncated or corrupt
+     * @throws MediaException.Unsupported if an unknown critical chunk precedes the image data
+     * @throws MediaException.LimitExceeded if the image exceeds the limits or decoding runs out of memory
+     * @throws MediaException.Io if reading the source fails
+     * @see #decodeInto(MediaSource, ImageDecoderOptions, PixelTarget)
+     */
+    public static DecodedPixels decodeInto(MediaSource source, PixelTarget target) {
+        return decodeInto(source, ImageDecoderOptions.defaults(), target);
+    }
+
+    /**
+     * Decodes the static image of a PNG datastream into caller memory as 8-bit RGBA, without allocating a picture.
+     *
+     * <p>The pixels written are, byte for byte, those of the {@link RgbaPicture} that
+     * {@link #decode(MediaSource, ImageDecoderOptions)} returns under the same limits with
+     * {@link ImageDecoderOptions#highBitDepth()} unset, laid out as {@link PixelTarget} describes: for an APNG, the
+     * default image. The target is asked for memory once, on the calling thread, when the header chunks have been
+     * read and checked against the limits; when they are invalid or exceed the limits, it is not asked. An exception
+     * the target throws propagates unchanged. When the image data turns out invalid, or writing fails, the content of
+     * the memory is unspecified.
+     *
+     * @apiNote A region and a conversion to sRGB build a picture of their own, so
+     * {@link #decode(MediaSource, ImageDecoderOptions)} offers them instead.
+     * @param source the input, read from offset zero
+     * @param options the limits and the exact choice; the bit depth choice and the size hint are ignored
+     * @param target the memory the pixels are written into
+     * @return the size of the pixels written and the description of the image, without its EXIF and XMP metadata,
+     * which are not kept
+     * @throws NullPointerException if the target returns {@code null}
+     * @throws IllegalArgumentException if the options ask for a region or a conversion to sRGB, or the memory the
+     * target returns is read-only, too short or confined to one thread
+     * @throws IllegalStateException if the arena of the memory the target returns is already closed when the target
+     * returns it
+     * @throws MediaException.Malformed if the datastream is invalid, truncated or corrupt
+     * @throws MediaException.Unsupported if an unknown critical chunk precedes the image data, or the options ask for
+     * an exact datastream and it holds more than its image
+     * @throws MediaException.LimitExceeded if the image exceeds the limits of {@code options} or decoding runs out of
+     * memory
+     * @throws MediaException.Io if reading the source fails
+     */
+    public static DecodedPixels decodeInto(MediaSource source, ImageDecoderOptions options, PixelTarget target) {
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(target, "target");
+        if (options.region().isPresent()) {
+            throw new IllegalArgumentException("decodeInto does not cut out a region: decode cuts it out of a picture");
+        }
+        if (options.convertToSrgb()) {
+            throw new IllegalArgumentException("decodeInto does not convert to sRGB: decode converts into a picture");
+        }
+        try (var _ = ParallelBands.operation()) {
+            var limits = options.limits();
+            var reader = Guards.malformed("PNG datastream", () -> {
+                var opened = new PngReader(source, limits, true, false);
+                opened.releaseWhileReading();
+                if (options.exact()) {
+                    opened.requireExact(8);
+                }
+                opened.readPrelude();
+                var header = opened.header();
+                LimitChecks.checkPicture(limits, header.width(), header.height());
+                LimitChecks.checkAllocation(limits, 4L * header.width() * header.height());
+                return opened;
+            });
+            var header = reader.header();
+            var width = header.width();
+            var height = header.height();
+            var memory = SharedSegments.requireTarget(target.pixels(width, height), width, height);
+            return Guards.malformed("PNG datastream", () -> {
+                var converter = PngRowConverter.of(header, reader.palette(), reader.paletteSize(),
+                        reader.transparencyKey());
+                try (var pixels = new PngPixelDecoder(header, converter, PngFilterKernel.INSTANCE)) {
+                    pixels.decodeInto(reader, width, height, memory);
+                    if (options.exact()) {
+                        reader.requirePaletteUsed(memory);
+                        pixels.requireEnd(reader);
+                    }
+                }
+                reader.finishImageData();
+                if (options.exact()) {
+                    reader.requireEnd();
+                }
+                return new DecodedPixels(width, height, reader.hasAlpha(), ImageFormat.PNG, reader.orientation(),
+                        width, height, Optional.ofNullable(reader.iccProfile()),
+                        Optional.ofNullable(reader.colorProfile()), Optional.ofNullable(reader.density()));
             });
         }
     }
@@ -248,13 +369,13 @@ public final class PngDecoder {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(options, "options");
         return Guards.malformed("PNG datastream", () -> {
-            var scan = new PngReader(source, options.limits(), false);
+            var scan = new PngReader(source, options.limits(), false, false);
             scan.readPrelude();
             if (scan.animated()) {
                 scan.validateAnimation();
             }
             return SeekableAnimationReader.of(() -> {
-                var reader = new PngReader(source, options.limits(), false);
+                var reader = new PngReader(source, options.limits(), false, false);
                 reader.readPrelude();
                 return new ApngAnimationReader(reader, options.limits());
             });

@@ -7,6 +7,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.util.SplittableRandom;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -91,6 +95,29 @@ class JxlBitReaderTest {
         assertEquals(-2.5f, reader.readF16());
         assertEquals(0x1p-24f, reader.readF16());
         assertThrows(MediaException.Malformed.class, reader::readF16);
+    }
+
+    @Test
+    @DisplayName("reads a range of native memory exactly as it reads the same range of an array")
+    void segment() {
+        var bytes = new byte[203];
+        new SplittableRandom(3).nextBytes(bytes);
+        var widths = new SplittableRandom(4);
+        try (var arena = Arena.ofConfined()) {
+            var segment = arena.allocate(bytes.length);
+            MemorySegment.copy(bytes, 0, segment, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            var expected = new JxlBitReader(bytes, 5, 190);
+            var actual = new JxlBitReader(segment, 5, 190);
+            while (expected.remainingBits() > 0) {
+                var count = (int) Math.min(widths.nextInt(33), expected.remainingBits());
+                assertEquals(expected.peek(32), actual.peek(32));
+                assertEquals(expected.readBits(count), actual.readBits(count));
+                assertEquals(expected.bitPosition(), actual.bitPosition());
+            }
+            assertEquals(0, actual.remainingBits());
+            assertThrows(MediaException.Malformed.class, () -> actual.readBits(1));
+            assertThrows(IndexOutOfBoundsException.class, () -> new JxlBitReader(segment, 200, 4));
+        }
     }
 
     @Test

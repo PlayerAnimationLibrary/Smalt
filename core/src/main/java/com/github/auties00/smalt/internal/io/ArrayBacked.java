@@ -8,7 +8,7 @@ import com.github.auties00.smalt.io.MediaSource;
  *
  * <p>Source offset {@code p} is {@code array()[arrayOffset() + p]}, for {@code p} below
  * {@link MediaSource#size()}. A parser must never write into the array and must never hand it,
- * or a view of it, to its caller: every payload it returns is still a copy.
+ * or a view of it, to the caller of the decoder: every payload it returns is still a copy.
  */
 public interface ArrayBacked {
     /**

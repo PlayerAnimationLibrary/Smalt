@@ -189,7 +189,7 @@ class EncoderPrimitivesTest {
             var header = new ImageHeader(size[0], size[1], 6, 0, 0, 0, 0,
                     new ImageHeader.Animation(1000, 1, 3, false), new BitDepth(false, 10, 0), false, extra, true,
                     color, new ImageHeader.ToneMapping(10000, 0, false, 0), ImageHeader.OpsinInverse.DEFAULT,
-                    UpsamplingWeights.UP2, UpsamplingWeights.UP4, UpsamplingWeights.UP8);
+                    UpsamplingWeights.UP2, UpsamplingWeights.UP4, UpsamplingWeights.UP8, false);
             var w = new JxlBitWriter();
             HeaderWriter.writeImageHeader(w, header);
             var data = w.toByteArray();
@@ -216,7 +216,8 @@ class EncoderPrimitivesTest {
         var image = new ImageHeader(300, 200, 1, 0, 0, 0, 0, new ImageHeader.Animation(1000, 1, 0, false),
                 BitDepth.DEFAULT, true, List.of(new ExtraChannelInfo(ExtraChannelInfo.TYPE_ALPHA, BitDepth.DEFAULT,
                 0, "", false, null, 0)), false, ColorEncoding.SRGB, ImageHeader.ToneMapping.DEFAULT,
-                ImageHeader.OpsinInverse.DEFAULT, UpsamplingWeights.UP2, UpsamplingWeights.UP4, UpsamplingWeights.UP8);
+                ImageHeader.OpsinInverse.DEFAULT, UpsamplingWeights.UP2, UpsamplingWeights.UP4, UpsamplingWeights.UP8,
+                false);
         var f = new HeaderWriter.Frame();
         f.modular = true;
         f.groupSizeShift = 2;

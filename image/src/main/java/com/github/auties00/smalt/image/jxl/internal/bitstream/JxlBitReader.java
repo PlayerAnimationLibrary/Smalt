@@ -4,8 +4,8 @@ package com.github.auties00.smalt.image.jxl.internal.bitstream;
 
 import com.github.auties00.smalt.MediaException;
 
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteOrder;
 
 /**
@@ -13,27 +13,28 @@ import java.nio.ByteOrder;
  * ISO/IEC 18181-1 section 4 ({@code U32}, {@code U64}, {@code F16}, {@code Bool}, {@code Enum},
  * {@code ZeroPadToByte}).
  *
- * <p>The reader covers one byte range of an array. Bits are buffered 64 at a time; a read that
- * needs bits past the end of the range raises {@link MediaException.Malformed}, so every truncated
- * structure is rejected. {@link #peek(int)} may look past the end (the missing bits read as zero)
- * because the entropy decoders peek a fixed number of bits before they know how many a code uses;
- * the following {@link #consume(int)} still fails when the code itself does not fit.
+ * <p>The reader covers one byte range of a memory segment, on the heap or native, and reads it in place. Bits are
+ * buffered 64 at a time; a read that needs bits past the end of the range raises {@link MediaException.Malformed},
+ * so every truncated structure is rejected. {@link #peek(int)} may look past the end (the missing bits read as
+ * zero) because the entropy decoders peek a fixed number of bits before they know how many a code uses; the
+ * following {@link #consume(int)} still fails when the code itself does not fit.
  *
  * <p>Every decoding thread uses its own reader. Instances are not thread-safe.
  *
- * @implNote This implementation refills by loading eight bytes at once with a little-endian view
+ * @implNote This implementation refills by loading eight bytes at once in little-endian order
  * and keeps at least 56 valid bits whenever eight bytes remain.
  */
 public final class JxlBitReader {
     /**
-     * The little-endian {@code long} view used to refill eight bytes at once.
+     * The unaligned little-endian {@code long} layout used to refill eight bytes at once.
      */
-    private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfLong LONG_LE =
+            ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     /**
-     * The array holding the bitstream.
+     * The segment holding the bitstream.
      */
-    private final byte[] data;
+    private final MemorySegment data;
 
     /**
      * The index one past the last byte of the range.
@@ -61,7 +62,7 @@ public final class JxlBitReader {
     private int bits;
 
     /**
-     * Creates a reader over a byte range.
+     * Constructs a reader over a byte range of an array.
      *
      * @param data the array holding the bitstream
      * @param offset the index of the first byte
@@ -69,8 +70,21 @@ public final class JxlBitReader {
      * @throws IndexOutOfBoundsException if the range is outside the array
      */
     public JxlBitReader(byte[] data, int offset, int length) {
-        if (offset < 0 || length < 0 || offset > data.length - length) {
-            throw new IndexOutOfBoundsException("range " + offset + "+" + length + " outside " + data.length);
+        this(MemorySegment.ofArray(data), offset, length);
+    }
+
+    /**
+     * Constructs a reader over a byte range of a segment, read in place.
+     *
+     * @param data the segment holding the bitstream, smaller than 2 GiB; it must not change while the reader is in
+     * use
+     * @param offset the offset of the first byte
+     * @param length the number of bytes
+     * @throws IndexOutOfBoundsException if the range is outside the segment
+     */
+    public JxlBitReader(MemorySegment data, int offset, int length) {
+        if (offset < 0 || length < 0 || offset > data.byteSize() - length) {
+            throw new IndexOutOfBoundsException("range " + offset + "+" + length + " outside " + data.byteSize());
         }
         this.data = data;
         this.start = offset;
@@ -83,14 +97,14 @@ public final class JxlBitReader {
      */
     private void refill() {
         if (end - position >= 8) {
-            var word = (long) LONG_LE.get(data, position);
+            var word = data.get(LONG_LE, position);
             buffer |= word << bits;
             position += (63 - bits) >>> 3;
             bits |= 56;
             return;
         }
         while (bits <= 56 && position < end) {
-            buffer |= (data[position++] & 0xFFL) << bits;
+            buffer |= (data.get(ValueLayout.JAVA_BYTE, position++) & 0xFFL) << bits;
             bits += 8;
         }
     }

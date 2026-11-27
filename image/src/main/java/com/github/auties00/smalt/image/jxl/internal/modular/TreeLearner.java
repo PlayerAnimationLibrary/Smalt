@@ -154,7 +154,8 @@ final class TreeLearner {
         var pixelFraction = (double) learner.totalSamples / Math.max(1, total);
         var required = pixelFraction * 0.9 + 0.1;
         learner.table = null;
-        learner.findBestSplit((float) (settings.nodeThreshold() * required), settings.fastDecodeMultiplier(), tree);
+        learner.findBestSplit((float) (settings.nodeThreshold() * required), settings.fastDecodeMultiplier(),
+                settings.maxNodes(), tree);
         return tree;
     }
 
@@ -452,11 +453,11 @@ final class TreeLearner {
         }
     }
 
-    private void findBestSplit(float threshold, float fastDecodeMultiplier, ModularEncoder.Tree tree) {
-        record Node(int pos, int begin, int end, long used) {
+    private void findBestSplit(float threshold, float fastDecodeMultiplier, int maxNodes, ModularEncoder.Tree tree) {
+        record Node(int pos, int begin, int end, long used, int depth) {
         }
         var stack = new ArrayList<Node>();
-        stack.add(new Node(0, 0, size, 0));
+        stack.add(new Node(0, 0, size, 0, 0));
         var numPred = predictors.length;
         var numProps = props.length;
         while (!stack.isEmpty()) {
@@ -464,7 +465,9 @@ final class TreeLearner {
             var pos = node.pos();
             var begin = node.begin();
             var end = node.end();
-            if (begin == end) {
+            // a node stays a leaf under as many decisions as a bounded decode accepts, and once the two nodes of a
+            // split would take the tree past the nodes it may have
+            if (begin == end || node.depth() == MaTree.BOUNDED_DEPTH || tree.size() + 2 > maxNodes) {
                 continue;
             }
             var maxSymbols = 0;
@@ -626,8 +629,8 @@ final class TreeLearner {
                 if (p >= 2) {
                     used |= 1L << best.prop;
                 }
-                stack.add(new Node(lchild + 1, begin, best.pos, used));
-                stack.add(new Node(lchild, best.pos, end, used));
+                stack.add(new Node(lchild + 1, begin, best.pos, used, node.depth() + 1));
+                stack.add(new Node(lchild, best.pos, end, used, node.depth() + 1));
             }
         }
     }

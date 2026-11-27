@@ -50,6 +50,11 @@ public final class FrameHeader {
     public static final int MODULAR = 1;
 
     /**
+     * The group size shift of the frames the lossless encoder writes, and of a bounded frame: groups of 256 pixels.
+     */
+    public static final int LOSSLESS_GROUP_SIZE_SHIFT = 1;
+
+    /**
      * The flag that enables noise synthesis.
      */
     public static final long FLAG_NOISE = 0x1;
@@ -304,6 +309,11 @@ public final class FrameHeader {
     public final boolean preview;
 
     /**
+     * Whether the header or its restoration filter holds extensions, which are skipped.
+     */
+    public final boolean extended;
+
+    /**
      * Creates a header from its fields.
      *
      * @param b the fields
@@ -341,6 +351,7 @@ public final class FrameHeader {
         this.gaborWeights = b.gaborWeights;
         this.epf = b.epf;
         this.preview = b.preview;
+        this.extended = b.extended;
     }
 
     /**
@@ -512,6 +523,11 @@ public final class FrameHeader {
          * Whether this is the preview frame.
          */
         boolean preview;
+
+        /**
+         * Whether the header or its restoration filter holds extensions.
+         */
+        boolean extended;
     }
 
     /**
@@ -655,7 +671,7 @@ public final class FrameHeader {
             }
             b.name = ExtraChannelInfo.readName(br);
             readRestorationFilter(br, b);
-            Extensions.skip(br);
+            b.extended |= Extensions.skip(br);
         } else {
             b.resetsCanvas = true;
             b.saveBeforeCt = false;
@@ -847,7 +863,7 @@ public final class FrameHeader {
             }
             b.epf = new EpfParams(iterations, sharp, scale, quantMul, pass0, pass2, border, sigmaModular);
         }
-        Extensions.skip(br);
+        b.extended |= Extensions.skip(br);
     }
 
     /**

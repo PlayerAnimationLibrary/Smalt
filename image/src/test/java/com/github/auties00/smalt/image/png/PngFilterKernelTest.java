@@ -6,6 +6,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.util.List;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -203,6 +207,54 @@ class PngFilterKernelTest {
             java.util.Arrays.fill(row, (byte) -128);
             var out = new byte[70_001];
             assertEquals(128 * 70_000, VECTOR.filterNone(row, 0, row.length, out, 1));
+        }
+    }
+
+    @Nested
+    @DisplayName("segment loops")
+    class SegmentEquivalence {
+        @ParameterizedTest(name = "distance {0}")
+        @ValueSource(ints = {1, 2, 3, 4, 6, 8})
+        @DisplayName("reconstruct into native memory exactly like the scalar kernel, from a native or a heap prior row")
+        void unfilter(int distance) {
+            var random = new Random(5000 + distance);
+            try (var arena = Arena.ofConfined()) {
+                for (var trial = 0; trial < 300; trial++) {
+                    var length = trial < 8 ? trial + 1 : distance * random.nextInt(1, 200);
+                    var rawOffset = random.nextInt(5);
+                    var outOffset = random.nextInt(5);
+                    var priorOffset = random.nextInt(5);
+                    var raw = bytes(random, rawOffset + length + random.nextInt(4));
+                    var prior = bytes(random, priorOffset + length + random.nextInt(4));
+                    var nativePrior = arena.allocate(prior.length);
+                    MemorySegment.copy(prior, 0, nativePrior, ValueLayout.JAVA_BYTE, 0, prior.length);
+                    for (var priorSegment : List.of(nativePrior, MemorySegment.ofArray(prior))) {
+                        for (var type = 1; type <= 4; type++) {
+                            var expected = bytes(new Random(trial), outOffset + length + 3);
+                            var actual = arena.allocate(expected.length);
+                            MemorySegment.copy(expected, 0, actual, ValueLayout.JAVA_BYTE, 0, expected.length);
+                            apply(SCALAR, type, raw, rawOffset, expected, outOffset, prior, priorOffset, length,
+                                    distance);
+                            applySegment(type, raw, rawOffset, actual, outOffset, priorSegment, priorOffset, length,
+                                    distance);
+                            assertArrayEquals(expected, actual.toArray(ValueLayout.JAVA_BYTE),
+                                    "type " + type + " length " + length);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void applySegment(int type, byte[] raw, int rawOffset, MemorySegment out, long outOffset,
+                                     MemorySegment prior, long priorOffset, int length, int distance) {
+        switch (type) {
+            case 1 -> ScalarPngFilterKernel.unfilterSub(raw, rawOffset, out, outOffset, length, distance);
+            case 2 -> ScalarPngFilterKernel.unfilterUp(raw, rawOffset, out, outOffset, prior, priorOffset, length);
+            case 3 -> ScalarPngFilterKernel.unfilterAverage(raw, rawOffset, out, outOffset, prior, priorOffset, length,
+                    distance);
+            default -> ScalarPngFilterKernel.unfilterPaeth(raw, rawOffset, out, outOffset, prior, priorOffset, length,
+                    distance);
         }
     }
 

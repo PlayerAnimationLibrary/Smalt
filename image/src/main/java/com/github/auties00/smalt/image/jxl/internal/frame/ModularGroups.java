@@ -12,6 +12,8 @@ import com.github.auties00.smalt.image.jxl.internal.modular.ModularImage;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
  * Decodes the parts of a frame's global modular image that are stored group by group (ISO/IEC
@@ -53,6 +55,11 @@ public final class ModularGroups {
     private final MediaLimits limits;
 
     /**
+     * Whether the modular image of every group is bounded.
+     */
+    private final boolean bounded;
+
+    /**
      * The index of the first channel decoded by groups.
      */
     private final int start;
@@ -63,6 +70,12 @@ public final class ModularGroups {
     private final int[] passOf;
 
     /**
+     * The idle holders of a pruned tree: a group takes one for its stream and gives it back, so the groups of a frame
+     * prune in as many holders as groups are decoded at once.
+     */
+    private final Queue<MaTree.Pruned> idle = new ConcurrentLinkedQueue<>();
+
+    /**
      * Prepares the grouped decoding of a global modular image.
      *
      * @param image the global modular image, its global prefix already decoded
@@ -71,15 +84,18 @@ public final class ModularGroups {
      * @param globalTree the global MA tree, or {@code null}
      * @param bitDepth the bit depth of the samples
      * @param limits the resource bounds
+     * @param bounded whether the modular image of every group is bounded, as
+     * {@link ModularImage#read(JxlBitReader, List, MaTree, int, MediaLimits, boolean, boolean)} describes
      * @throws MediaException.Malformed if a channel cannot be split into groups
      */
     public ModularGroups(ModularImage image, int start, FrameHeader frame, MaTree globalTree, int bitDepth,
-                         MediaLimits limits) {
+                         MediaLimits limits, boolean bounded) {
         this.image = image;
         this.frame = frame;
         this.globalTree = globalTree;
         this.bitDepth = bitDepth;
         this.limits = limits;
+        this.bounded = bounded;
         this.start = start;
         var channels = image.channels();
         this.passOf = new int[channels.size()];
@@ -187,8 +203,16 @@ public final class ModularGroups {
         if (subChannels.isEmpty()) {
             return;
         }
-        var sub = ModularImage.read(br, subChannels, globalTree, bitDepth, limits, true);
-        sub.decode(br, streamIndex, sub.channels().size());
+        var sub = ModularImage.read(br, subChannels, globalTree, bitDepth, limits, true, bounded);
+        var pruned = idle.poll();
+        if (pruned == null) {
+            pruned = new MaTree.Pruned();
+        }
+        try {
+            sub.decode(br, streamIndex, sub.channels().size(), pruned);
+        } finally {
+            idle.add(pruned);
+        }
         var decoded = sub.finish();
         for (var k = 0; k < indices.size(); k++) {
             var target = channels.get(indices.get(k));

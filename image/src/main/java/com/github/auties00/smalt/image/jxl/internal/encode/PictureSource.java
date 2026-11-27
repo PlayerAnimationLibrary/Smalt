@@ -18,6 +18,8 @@ import com.github.auties00.smalt.image.jxl.internal.header.ColorEncoding;
 import com.github.auties00.smalt.image.jxl.internal.header.ExtraChannelInfo;
 import com.github.auties00.smalt.image.ops.ImageOps;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -80,15 +82,32 @@ public final class PictureSource {
 
     private static JxlImageEncoder.Source fromRgba(RgbaPicture r, ColorProfile profile, int orientation,
                                                    boolean allowGray) {
-        var w = r.width();
-        var h = r.height();
-        var px = r.pixels();
-        var stride = r.stride();
+        return ofRgba(MemorySegment.ofArray(r.pixels()), r.stride(), r.width(), r.height(), r.hasAlpha(), profile,
+                orientation, allowGray);
+    }
+
+    /**
+     * Converts 8-bit RGBA pixels held in memory, as an {@link RgbaPicture} of the same samples converts.
+     *
+     * @param px the packed 8-bit R, G, B, A samples, with straight alpha
+     * @param stride the distance between the starts of two rows, in bytes
+     * @param w the image width in pixels
+     * @param h the image height in pixels
+     * @param hasAlpha whether the A samples are coded
+     * @param profile the color profile, or {@code null} for sRGB
+     * @param orientation the EXIF orientation code, from 1 to 8
+     * @param allowGray whether pixels of gray samples may be coded as gray
+     * @return the source
+     * @throws IllegalArgumentException if the profile does not describe the pixels' channels
+     */
+    public static JxlImageEncoder.Source ofRgba(MemorySegment px, long stride, int w, int h, boolean hasAlpha,
+                                                ColorProfile profile, int orientation, boolean allowGray) {
         var gray = allowGray && (profile == null || profile.colorSpace() == ProfileColorSpace.GRAY);
         for (var y = 0; y < h && gray; y++) {
             for (var x = 0; x < w; x++) {
-                var o = y * stride + x * 4;
-                if (px[o] != px[o + 1] || px[o] != px[o + 2]) {
+                var o = y * stride + x * 4L;
+                var r = px.get(ValueLayout.JAVA_BYTE, o);
+                if (r != px.get(ValueLayout.JAVA_BYTE, o + 1) || r != px.get(ValueLayout.JAVA_BYTE, o + 2)) {
                     gray = false;
                     break;
                 }
@@ -97,27 +116,25 @@ public final class PictureSource {
         var planes = new ArrayList<int[]>();
         var colors = gray ? 1 : 3;
         for (var c = 0; c < colors; c++) {
-            var plane = new int[w * h];
-            for (var y = 0; y < h; y++) {
-                for (var x = 0; x < w; x++) {
-                    plane[y * w + x] = px[y * stride + x * 4 + c] & 0xFF;
-                }
-            }
-            planes.add(plane);
+            planes.add(plane(px, stride, w, h, c));
         }
         var extra = new ArrayList<int[]>();
         var info = new ArrayList<ExtraChannelInfo>();
-        if (r.hasAlpha()) {
-            var plane = new int[w * h];
-            for (var y = 0; y < h; y++) {
-                for (var x = 0; x < w; x++) {
-                    plane[y * w + x] = px[y * stride + x * 4 + 3] & 0xFF;
-                }
-            }
-            extra.add(plane);
+        if (hasAlpha) {
+            extra.add(plane(px, stride, w, h, 3));
             info.add(alpha(BitDepth.DEFAULT, false));
         }
         return source(w, h, planes, BitDepth.DEFAULT, extra, info, profile, gray, orientation);
+    }
+
+    private static int[] plane(MemorySegment px, long stride, int w, int h, int c) {
+        var plane = new int[w * h];
+        for (var y = 0; y < h; y++) {
+            for (var x = 0; x < w; x++) {
+                plane[y * w + x] = px.get(ValueLayout.JAVA_BYTE, y * stride + x * 4L + c) & 0xFF;
+            }
+        }
+        return plane;
     }
 
     private static JxlImageEncoder.Source fromRgba16(Rgba16Picture r, ColorProfile profile, int orientation,

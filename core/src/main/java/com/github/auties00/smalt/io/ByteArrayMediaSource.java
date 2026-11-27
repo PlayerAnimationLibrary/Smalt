@@ -1,8 +1,10 @@
 package com.github.auties00.smalt.io;
 
+import com.github.auties00.smalt.MediaLimits;
 import com.github.auties00.smalt.internal.io.ArrayBacked;
 import com.github.auties00.smalt.internal.io.LocalSource;
 
+import java.lang.foreign.MemorySegment;
 import java.util.Objects;
 
 /**
@@ -10,7 +12,7 @@ import java.util.Objects;
  *
  * <p>The array is shared, not copied, and reads never block, so concurrent readers need no
  * synchronization. The module's own parsers see the array through {@link ArrayBacked} and read
- * it in place.
+ * it in place, and {@link #readAll} returns the range itself.
  */
 final class ByteArrayMediaSource implements MediaSource, ArrayBacked, LocalSource {
     /**
@@ -59,6 +61,11 @@ final class ByteArrayMediaSource implements MediaSource, ArrayBacked, LocalSourc
         var count = (int) Math.min(length, this.length - position);
         System.arraycopy(data, this.offset + (int) position, buffer, offset, count);
         return count;
+    }
+
+    @Override
+    public MemorySegment readAll(MediaLimits limits, boolean once) {
+        return MemorySegment.ofArray(data).asSlice(offset, length).asReadOnly();
     }
 
     @Override

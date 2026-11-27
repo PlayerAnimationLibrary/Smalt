@@ -17,6 +17,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -168,6 +171,36 @@ class JxlDecoderTest {
             assertEquals(1, gray.colorChannels());
             var cmyk = JxlDecoder.decodeFloat(MediaSource.of(file("cmyk_layers")));
             assertTrue(cmyk.extraChannel(JxlChannelType.BLACK).isPresent());
+        }
+
+        @ParameterizedTest(name = "{0}")
+        @CsvSource({"grayscale", "patches"})
+        @DisplayName("decodes a file in a direct buffer, read in place, as it decodes the same bytes in an array")
+        void directBuffer(String name) {
+            var data = file(name);
+            var direct = ByteBuffer.allocateDirect(data.length).put(data).flip();
+            var expected = (RgbaPicture) JxlDecoder.decode(MediaSource.of(data)).picture();
+            var actual = (RgbaPicture) JxlDecoder.decode(MediaSource.of(direct)).picture();
+            assertEquals(expected.width(), actual.width());
+            assertArrayEquals(expected.pixels(), actual.pixels());
+        }
+
+        @Test
+        @DisplayName("reads a file held in memory in place under a byte limit below its size, which a stream exceeds")
+        void inPlaceUnderLimit() throws IOException {
+            byte[] codestream;
+            try (var input = JxlDecoderTest.class.getResourceAsStream(
+                    "/com/github/auties00/smalt/image/jxl/features/progressive.jxl")) {
+                codestream = input.readAllBytes();
+            }
+            var file = JxlBoxes.container(codestream, JxlBoxes.box("abcd", new byte[1 << 20]));
+            var limited = ImageDecoderOptions.builder()
+                    .limits(MediaLimits.DEFAULT.toBuilder().maxBytes(file.length - 1).build()).build();
+            var direct = ByteBuffer.allocateDirect(file.length).put(file).flip();
+            assertEquals(160, JxlDecoder.decode(MediaSource.of(file), limited).picture().width());
+            assertEquals(160, JxlDecoder.decode(MediaSource.of(direct), limited).picture().width());
+            assertThrows(MediaException.LimitExceeded.class,
+                    () -> JxlDecoder.decode(MediaSource.of(new ByteArrayInputStream(file), file.length), limited));
         }
 
         @Test

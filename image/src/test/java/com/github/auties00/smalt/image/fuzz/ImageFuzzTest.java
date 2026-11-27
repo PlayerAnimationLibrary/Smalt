@@ -8,6 +8,7 @@ import com.github.auties00.smalt.image.DecodedImage;
 import com.github.auties00.smalt.image.ImageDecoderOptions;
 import com.github.auties00.smalt.image.ImageFormat;
 import com.github.auties00.smalt.image.Images;
+import com.github.auties00.smalt.image.RgbaPicture;
 import com.github.auties00.smalt.image.gainmap.GainMap;
 import com.github.auties00.smalt.image.internal.jbig.JbigDecoder;
 import com.github.auties00.smalt.image.internal.lerc.LercDecoder;
@@ -20,12 +21,14 @@ import com.github.auties00.smalt.image.jpeg.JpegDecoder;
 import com.github.auties00.smalt.image.jxl.JxlDecoder;
 import com.github.auties00.smalt.image.jxl.JxlEncoder;
 import com.github.auties00.smalt.image.jxl.JxlEncoderOptions;
+import com.github.auties00.smalt.image.png.PngDecoder;
 import com.github.auties00.smalt.io.DataReferenceResolver;
 import com.github.auties00.smalt.io.MediaSource;
 import com.github.auties00.smalt.testkit.fuzz.Fuzz;
 import com.github.auties00.smalt.testkit.fuzz.FuzzGainMaps;
 import com.github.auties00.smalt.testkit.fuzz.FuzzMedia;
 
+import java.lang.foreign.MemorySegment;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -33,11 +36,14 @@ import java.util.zip.DataFormatException;
 
 /**
  * Fuzz targets of the image decoders of this module, one per format. Each input is probed, decoded at full and
- * reduced size, read as an animation and as pages (see {@link FuzzMedia#image}). The format-specific entry
- * points have targets of their own: the JPEG 2000 channel decoder ({@link Jp2Decoder#decodeChannels}), the JPEG XL
- * floating-point decoder ({@link JxlDecoder#decodeFloat}), the JPEG XL preview, gain map, box, reduced-size and
- * seek entry points ({@link JxlDecoder#decodePreview}, {@link JxlDecoder#decodeGainMap},
- * {@link JxlDecoder#readBoxes}), the JPEG XL to JPEG reconstruction ({@link JxlDecoder#reconstructJpeg}), and
+ * reduced size, read as an animation and as pages (see {@link FuzzMedia#image}); a PNG input is also decoded into
+ * caller memory ({@link PngDecoder#decodeInto}), whose pixels must equal those {@code decode} returns. The
+ * format-specific entry points have targets of their own: the JPEG 2000 channel decoder
+ * ({@link Jp2Decoder#decodeChannels}), the JPEG XL
+ * floating-point decoder ({@link JxlDecoder#decodeFloat}), the JPEG XL preview, gain map, box, reduced-size,
+ * caller-memory and seek entry points ({@link JxlDecoder#decodePreview}, {@link JxlDecoder#decodeGainMap},
+ * {@link JxlDecoder#readBoxes}, {@link JxlDecoder#decodeInto}, whose pixels must equal those {@code decode}
+ * returns), the JPEG XL to JPEG reconstruction ({@link JxlDecoder#reconstructJpeg}), and
  * the JPEG parser of the lossless JPEG recompression ({@link JxlEncoder#recompressJpeg}), whose output must rebuild
  * the input byte for byte, and the general-purpose decoders of the TIFF compressions: Zstandard (whose output is also encoded and decoded
  * back), XZ, LERC and JBIG.
@@ -50,7 +56,18 @@ class ImageFuzzTest {
 
     @FuzzTest
     void png(byte[] data) {
-        FuzzMedia.image(ImageFormat.PNG, data);
+        var run = FuzzMedia.image(ImageFormat.PNG, data);
+        var options = ImageDecoderOptions.builder().limits(Fuzz.LIMITS).build();
+        run.value("decode for decodeInto", () -> PngDecoder.decode(MediaSource.of(data), options)).ifPresent(image -> {
+            // under the same options decodeInto succeeds too and writes, byte for byte, the picture decode returned
+            var picture = (RgbaPicture) image.picture();
+            var written = new byte[4 * picture.width() * picture.height()];
+            PngDecoder.decodeInto(MediaSource.of(data), options, (width, height) -> MemorySegment.ofArray(written));
+            if (!Arrays.equals(written, picture.pixels())) {
+                throw new AssertionError("decodeInto wrote other pixels than decode returned");
+            }
+            run.output();
+        });
     }
 
     @FuzzTest
@@ -209,6 +226,13 @@ class ImageFuzzTest {
                 throw new AssertionError("a reduced picture larger than the image: " + image);
             }
             run.output();
+            // under the same options decodeInto succeeds too and writes, byte for byte, the picture decode returned
+            var picture = (RgbaPicture) image.picture();
+            var written = new byte[4 * picture.width() * picture.height()];
+            JxlDecoder.decodeInto(MediaSource.of(data), hinted, (width, height) -> MemorySegment.ofArray(written));
+            if (!Arrays.equals(written, picture.pixels())) {
+                throw new AssertionError("decodeInto wrote other pixels than decode returned");
+            }
         });
         run.step("seek", () -> {
             try (var animation = JxlDecoder.openAnimation(MediaSource.of(data), options)) {

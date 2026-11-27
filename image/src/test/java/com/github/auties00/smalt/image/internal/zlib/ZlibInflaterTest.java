@@ -7,8 +7,16 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
@@ -16,12 +24,14 @@ import java.util.zip.Inflater;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Compresses generated data with the JDK's {@link Deflater} and checks that {@link ZlibInflater}
- * restores it whatever the sizes of the input and output pieces, and that it accepts and rejects
+ * restores it whatever the sizes of the input and output pieces, also from one memory the caller
+ * overwrites with each next piece, that it reads its input in place, and that it accepts and rejects
  * damaged streams like {@link Inflater}.
  */
 @DisplayName("ZlibInflater matches java.util.zip.Inflater")
@@ -91,10 +101,28 @@ class ZlibInflaterTest {
     }
 
     static byte[] inflate(byte[] compressed, int inputPiece, int outputPiece) throws DataFormatException {
+        return inflate(compressed, inputPiece, outputPiece, null);
+    }
+
+    static byte[] inflate(byte[] compressed, int inputPiece, int outputPiece, MemorySegment reused)
+            throws DataFormatException {
+        var ends = new ArrayList<Integer>();
+        for (var end = 0L; end < compressed.length; ) {
+            end = Math.min(end + inputPiece, compressed.length);
+            ends.add((int) end);
+        }
+        return inflate(compressed, ends, outputPiece, reused);
+    }
+
+    // feeds the pieces of compressed that end at ends, as slices of it or, with reused set, as copies in that one
+    // memory, overwritten before each next piece is copied in
+    static byte[] inflate(byte[] compressed, List<Integer> ends, int outputPiece, MemorySegment reused)
+            throws DataFormatException {
         var inflater = new ZlibInflater();
         var out = new ByteArrayOutputStream();
         var buffer = new byte[outputPiece];
         var fed = 0;
+        var next = 0;
         var stalls = 0;
         while (!inflater.finished()) {
             var count = inflater.inflate(buffer, 0, buffer.length);
@@ -107,11 +135,17 @@ class ZlibInflaterTest {
                 break;
             }
             if (inflater.needsInput()) {
-                if (fed >= compressed.length) {
+                if (next == ends.size()) {
                     fail("stream ends early after " + out.size() + " bytes");
                 }
-                var piece = Math.min(inputPiece, compressed.length - fed);
-                inflater.setInput(compressed, fed, piece);
+                var piece = ends.get(next++) - fed;
+                if (reused == null) {
+                    inflater.setInput(compressed, fed, piece);
+                } else {
+                    reused.fill((byte) 0x5A);
+                    MemorySegment.copy(compressed, fed, reused, ValueLayout.JAVA_BYTE, 0, piece);
+                    inflater.setInput(reused.asSlice(0, piece));
+                }
                 fed += piece;
                 stalls = 0;
                 continue;
@@ -148,8 +182,92 @@ class ZlibInflaterTest {
                 assertArrayEquals(original, inflate(zlib, Integer.MAX_VALUE, 1 << 20), "whole");
                 assertArrayEquals(original, inflate(zlib, 1, 777), "byte by byte");
                 assertArrayEquals(original, inflate(zlib, 13, 64), "13-byte input, 64-byte output");
+                assertArrayEquals(original, inflate(zlib, 13, 64, MemorySegment.ofArray(new byte[13])),
+                        "13-byte input in one reused array");
+                assertArrayEquals(original, inflate(zlib, 1, 777, Arena.ofAuto().allocate(1)),
+                        "byte by byte in one reused native byte");
+                // pieces longer than a cut-off header, so the start of the next one is joined to it and the rest waits
+                for (var piece : new int[]{1500, 4096, 65536}) {
+                    assertArrayEquals(original, inflate(zlib, piece, 4096, MemorySegment.ofArray(new byte[piece])),
+                            piece + "-byte input in one reused array");
+                    assertArrayEquals(original, inflate(zlib, piece, 4096, Arena.ofAuto().allocate(piece)),
+                            piece + "-byte input in one reused native memory");
+                }
             }
         }
+    }
+
+    @Test
+    @DisplayName("restores a stream split in two at every offset across its zlib, block and stored headers and its"
+            + " trailer")
+    void splits() throws DataFormatException {
+        var text = data(5, 70_000, 21);
+        var noise = data(0, 70_000, 22);
+        var dynamic = deflate(text, 6, Deflater.DEFAULT_STRATEGY, false);
+        // level 0 stores 65535 bytes per block, so a second stored header follows the first block's payload
+        var stored = deflate(noise, 0, Deflater.DEFAULT_STRATEGY, false);
+        var secondHeader = 2 + 5 + 65535;
+        for (var stream : List.of(Map.entry(text, dynamic), Map.entry(noise, stored))) {
+            var zlib = stream.getValue();
+            var offsets = new TreeSet<Integer>();
+            for (var offset = 0; offset < Math.min(zlib.length, 400); offset++) {
+                offsets.add(offset);
+            }
+            for (var offset = zlib.length - 16; offset <= zlib.length; offset++) {
+                offsets.add(offset);
+            }
+            if (zlib == stored) {
+                for (var offset = secondHeader - 8; offset <= secondHeader + 8; offset++) {
+                    offsets.add(offset);
+                }
+            }
+            for (var split : offsets) {
+                var reused = MemorySegment.ofArray(new byte[Math.max(split, zlib.length - split)]);
+                assertArrayEquals(stream.getKey(), inflate(zlib, List.of(split, zlib.length), 8192, reused),
+                        "split at " + split + " of " + zlib.length);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("reads its input in place")
+    void inPlace() throws DataFormatException {
+        var original = data(0, 1000, 4);
+        var zlib = deflate(original, 0, Deflater.DEFAULT_STRATEGY, false);
+        var inflater = new ZlibInflater();
+        inflater.setInput(zlib, 0, zlib.length);
+        // a stored block holds its bytes as they are, so a byte changed after setInput shows in the output
+        var payload = Collections.indexOfSubList(bytes(zlib), bytes(Arrays.copyOf(original, 16)));
+        zlib[payload + 10] ^= 1;
+        var out = new byte[100];
+        assertEquals(100, inflater.inflate(out, 0, out.length));
+        assertEquals((byte) (original[10] ^ 1), out[10]);
+    }
+
+    @Test
+    @DisplayName("refuses new input before the previous input is consumed, also while its rest waits behind a cut-off"
+            + " header")
+    void unconsumedInput() throws DataFormatException {
+        var zlib = deflate(data(5, 5000, 3), 6, Deflater.DEFAULT_STRATEGY, false);
+        var inflater = new ZlibInflater();
+        inflater.setInput(zlib, 0, zlib.length);
+        assertThrows(IllegalStateException.class, () -> inflater.setInput(zlib, 0, 1));
+        // the zlib header and 3 bytes of the dynamic block header: the block header is kept, and the next input's
+        // rest waits behind the part of it joined to the header
+        var split = new ZlibInflater();
+        split.setInput(zlib, 0, 5);
+        assertEquals(0, split.inflate(new byte[16], 0, 16));
+        assertTrue(split.needsInput());
+        split.setInput(zlib, 5, zlib.length - 5);
+        assertThrows(IllegalStateException.class, () -> split.setInput(zlib, 0, 1));
+    }
+
+    static List<Byte> bytes(byte[] data) {
+        var list = new ArrayList<Byte>(data.length);
+        for (var value : data) {
+            list.add(value);
+        }
+        return list;
     }
 
     @Test

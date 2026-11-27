@@ -3,6 +3,7 @@ package com.github.auties00.smalt.image.jxl.internal.encode;
 import com.github.auties00.smalt.image.jxl.internal.header.BitDepth;
 import com.github.auties00.smalt.image.jxl.internal.header.ColorEncoding;
 import com.github.auties00.smalt.image.jxl.internal.header.ExtraChannelInfo;
+import com.github.auties00.smalt.image.jxl.internal.header.FrameHeader;
 import com.github.auties00.smalt.image.jxl.internal.header.ImageHeader;
 import com.github.auties00.smalt.image.jxl.internal.header.UpsamplingWeights;
 import com.github.auties00.smalt.image.jxl.internal.modular.ModularChannel;
@@ -57,22 +58,24 @@ public final class JxlImageEncoder {
         }
         return new ImageHeader(s.width(), s.height(), s.orientation(), 0, 0, 0, 0, animation, s.depth(), modular16,
                 s.extraInfo(), xyb, s.colorEncoding(), tone, ImageHeader.OpsinInverse.DEFAULT,
-                UpsamplingWeights.UP2, UpsamplingWeights.UP4, UpsamplingWeights.UP8);
+                UpsamplingWeights.UP2, UpsamplingWeights.UP4, UpsamplingWeights.UP8, false);
     }
 
     /**
-     * Writes the codestream signature, the image header and the ICC profile, byte-aligned.
+     * Writes the codestream signature, the image header and the ICC profile to the tail of a codestream,
+     * byte-aligned.
      *
-     * @param out the output
+     * @param out the codestream
      * @param s the source
      * @param header the image header
      */
-    public static void writeHeaders(JxlBitWriter out, Source s, ImageHeader header) {
-        HeaderWriter.writeImageHeader(out, header);
+    public static void writeHeaders(BitWriterChain out, Source s, ImageHeader header) {
+        var tail = out.tail();
+        HeaderWriter.writeImageHeader(tail, header);
         if (header.colorEncoding().wantIcc()) {
-            IccWriter.write(out, s.icc());
+            IccWriter.write(tail, s.icc());
         }
-        out.zeroPadToByte();
+        tail.zeroPadToByte();
     }
 
     /**
@@ -84,7 +87,7 @@ public final class JxlImageEncoder {
      * @param frame the frame fields; encoding, filters and group size are set here
      * @param effort the effort, from 1 to 10
      */
-    public static void writeLosslessFrame(JxlBitWriter out, Source s, ImageHeader header, HeaderWriter.Frame frame,
+    public static void writeLosslessFrame(BitWriterChain out, Source s, ImageHeader header, HeaderWriter.Frame frame,
                                           int effort) {
         var channels = new ArrayList<ModularChannel>();
         var width = frame.haveCrop ? frame.width : s.width();
@@ -102,7 +105,7 @@ public final class JxlImageEncoder {
         frame.modular = true;
         frame.gaborish = false;
         frame.epfIterations = 0;
-        frame.groupSizeShift = 1;
+        frame.groupSizeShift = FrameHeader.LOSSLESS_GROUP_SIZE_SHIFT;
         var sections = ModularFrameEncoder.encode(channels, s.color().size(), bitDepth, effort,
                 frame.groupSizeShift);
         var groupDim = 128 << frame.groupSizeShift;
@@ -120,7 +123,7 @@ public final class JxlImageEncoder {
      * @param distance the Butteraugli distance target, above 0
      * @param effort the effort, from 1 to 10
      */
-    public static void writeLossyFrame(JxlBitWriter out, Source s, ImageHeader header, HeaderWriter.Frame frame,
+    public static void writeLossyFrame(BitWriterChain out, Source s, ImageHeader header, HeaderWriter.Frame frame,
                                        float distance, int effort) {
         var width = s.width();
         var height = s.height();
@@ -142,7 +145,7 @@ public final class JxlImageEncoder {
             }
             extra = ModularFrameEncoder.prepare(channels, 0, bitDepth, effort, 256, numLf);
             streams.add(extra.global());
-            settings.add(ModularFrameEncoder.treeSettings(effort, 30, 0));
+            settings.add(ModularFrameEncoder.treeSettings(effort, 30, 0, Integer.MAX_VALUE));
         }
         streams.addAll(vd.modularStreams());
         settings.addAll(vd.treeSettings(effort, false));
@@ -152,13 +155,13 @@ public final class JxlImageEncoder {
                     streams.add(g);
                 }
             }
-            settings.add(ModularFrameEncoder.treeSettings(effort, 30, 1 + 3 * numLf + 17));
+            settings.add(ModularFrameEncoder.treeSettings(effort, 30, 1 + 3 * numLf + 17, Integer.MAX_VALUE));
         }
         if (settings.getFirst().firstStream() != 0) {
             var first = settings.removeFirst();
             settings.addFirst(new ModularEncoder.TreeSettings(0, first.kind(), first.predictors(), first.properties(),
                     first.maxPropertyValues(), first.nodeThreshold(), first.sampleFraction(),
-                    first.fastDecodeMultiplier()));
+                    first.fastDecodeMultiplier(), first.maxNodes()));
         }
         var modular = ModularEncoder.encode(streams, settings, EntropyEncoder.Params.forEffort(effort, true));
         vd.tokenizeHf(EntropyEncoder.Params.forEffort(effort, false));

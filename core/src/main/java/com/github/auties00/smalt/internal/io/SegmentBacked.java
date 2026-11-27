@@ -6,13 +6,13 @@ import java.lang.foreign.MemorySegment;
 
 /**
  * Exposes the memory segment behind an in-memory {@link MediaSource} whose bytes are not a byte
- * array, so a parser can copy a payload straight out of the segment instead of staging it in a
- * buffer of its own first.
+ * array, so a parser can read the bytes in place, or copy a payload straight out of the segment,
+ * instead of staging them in a buffer of its own first.
  *
  * <p>Source offset {@code p} is the byte of {@link #segment()} at offset {@code p}, for {@code p}
  * below {@link MediaSource#size()}, which equals the segment size. The segment is accessible from
  * every thread. A parser must never write into the segment and must never hand it, or a slice of
- * it, to its caller: every payload it returns is a copy, made with one bulk
+ * it, to the caller of the decoder: every payload it returns is a copy, made with one bulk
  * {@link MemorySegment#copy(MemorySegment, java.lang.foreign.ValueLayout.OfByte, long, Object, int, int)}.
  */
 public interface SegmentBacked {

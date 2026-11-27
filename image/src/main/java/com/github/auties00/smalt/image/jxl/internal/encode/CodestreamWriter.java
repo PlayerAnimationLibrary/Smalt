@@ -3,11 +3,9 @@
    License. Modified for Smalt. */
 package com.github.auties00.smalt.image.jxl.internal.encode;
 
-import com.github.auties00.smalt.image.jxl.internal.bitstream.JxlBitReader;
 import com.github.auties00.smalt.image.jxl.internal.header.ExtraChannelInfo;
 import com.github.auties00.smalt.image.jxl.internal.header.ImageHeader;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -22,9 +20,9 @@ public final class CodestreamWriter {
     }
 
     /**
-     * Writes a frame: its header, its table of contents and its sections.
+     * Writes a frame: its header and its table of contents to the tail of the codestream, then its sections, linked.
      *
-     * @param out the codestream, byte-aligned
+     * @param out the codestream, its tail byte-aligned
      * @param frame the frame header fields
      * @param image the image header
      * @param sections the sections in TOC order: LF global, the LF groups, HF global and the pass groups; when
@@ -32,32 +30,31 @@ public final class CodestreamWriter {
      * @param numGroups the number of groups
      * @param numPasses the number of passes
      */
-    public static void writeFrame(JxlBitWriter out, HeaderWriter.Frame frame, ImageHeader image,
+    public static void writeFrame(BitWriterChain out, HeaderWriter.Frame frame, ImageHeader image,
                                   List<JxlBitWriter> sections, int numGroups, int numPasses) {
-        HeaderWriter.writeFrameHeader(out, frame, image);
-        byte[][] data;
+        var header = out.tail();
+        HeaderWriter.writeFrameHeader(header, frame, image);
+        List<JxlBitWriter> data;
         if (numGroups == 1 && numPasses == 1) {
             var merged = new JxlBitWriter(1024);
             for (var s : sections) {
                 merged.append(s);
             }
             merged.zeroPadToByte();
-            data = new byte[][]{merged.toByteArray()};
+            data = List.of(merged);
         } else {
-            data = new byte[sections.size()][];
-            for (var i = 0; i < sections.size(); i++) {
-                var s = sections.get(i);
+            for (var s : sections) {
                 s.zeroPadToByte();
-                data[i] = s.toByteArray();
             }
+            data = sections;
         }
-        var sizes = new int[data.length];
-        for (var i = 0; i < data.length; i++) {
-            sizes[i] = data[i].length;
+        var sizes = new int[data.size()];
+        for (var i = 0; i < sizes.length; i++) {
+            sizes[i] = data.get(i).byteLength();
         }
-        HeaderWriter.writeToc(out, sizes);
+        HeaderWriter.writeToc(header, sizes);
         for (var d : data) {
-            out.appendBytes(d, 0, d.length);
+            out.link(d);
         }
     }
 
@@ -66,12 +63,11 @@ public final class CodestreamWriter {
      * more than 16-bit buffers, a side exceeds 2^18 pixels or the area 2^28, the ICC profile exceeds 4 MiB, it has
      * more than 4 extra channels or a black ink channel; 5 otherwise.
      *
-     * @param codestream the bare codestream
+     * @param header the image header of the codestream
      * @param iccSize the size of its ICC profile in bytes, or 0 for none
      * @return 5 or 10
      */
-    public static int level(byte[] codestream, int iccSize) {
-        var header = ImageHeader.read(new JxlBitReader(codestream, 0, codestream.length));
+    public static int level(ImageHeader header, int iccSize) {
         var width = header.width();
         var height = header.height();
         var level10 = !header.modular16Bit() || width > 1 << 18 || height > 1 << 18
@@ -83,9 +79,9 @@ public final class CodestreamWriter {
     }
 
     /**
-     * Wraps a codestream in a container.
+     * Wraps a codestream in a container, linking the codestream into it.
      *
-     * @param codestream the bare codestream
+     * @param codestream the bare codestream, byte-aligned, never written to again
      * @param exif the EXIF block (a TIFF header and its directories), or {@code null} for none
      * @param xmp the XMP packet, or {@code null} for none
      * @param level the conformance level, 5 or 10; 10 adds a {@code jxll} box
@@ -93,10 +89,11 @@ public final class CodestreamWriter {
      * @param jbrd the payload of a {@code jbrd} box, or {@code null} for none
      * @return the file
      */
-    public static byte[] container(byte[] codestream, byte[] exif, byte[] xmp, int level, byte[] frameIndex,
-                                   byte[] jbrd) {
-        var out = new ByteArrayOutputStream(codestream.length + 256);
-        out.writeBytes(SIGNATURE_BOX);
+    public static BitWriterChain container(BitWriterChain codestream, byte[] exif, byte[] xmp, int level,
+                                           byte[] frameIndex, byte[] jbrd) {
+        var file = new BitWriterChain(256);
+        var out = file.tail();
+        out.appendBytes(SIGNATURE_BOX, 0, SIGNATURE_BOX.length);
         box(out, "ftyp", new byte[]{'j', 'x', 'l', ' ', 0, 0, 0, 0, 'j', 'x', 'l', ' '});
         if (level == 10) {
             box(out, "jxll", new byte[]{10});
@@ -105,9 +102,10 @@ public final class CodestreamWriter {
             box(out, "jbrd", jbrd);
         }
         if (exif != null) {
-            var payload = new byte[exif.length + 4];
-            System.arraycopy(exif, 0, payload, 4, exif.length);
-            box(out, "Exif", payload);
+            // The payload starts with a 4-byte offset to the TIFF header, here 0.
+            boxHeader(out, "Exif", 4L + exif.length);
+            writeInt(out, 0);
+            out.appendBytes(exif, 0, exif.length);
         }
         if (xmp != null) {
             box(out, "xml ", xmp);
@@ -115,28 +113,31 @@ public final class CodestreamWriter {
         if (frameIndex != null) {
             box(out, "jxli", frameIndex);
         }
-        box(out, "jxlc", codestream);
-        return out.toByteArray();
+        boxHeader(out, "jxlc", codestream.byteLength());
+        file.link(codestream);
+        return file;
     }
 
-    private static void box(ByteArrayOutputStream out, String type, byte[] payload) {
-        long size = 8L + payload.length;
+    private static void box(JxlBitWriter out, String type, byte[] payload) {
+        boxHeader(out, type, payload.length);
+        out.appendBytes(payload, 0, payload.length);
+    }
+
+    private static void boxHeader(JxlBitWriter out, String type, long payloadSize) {
+        var size = 8L + payloadSize;
+        var name = type.getBytes(StandardCharsets.US_ASCII);
         if (size > 0xFFFF_FFFFL) {
             writeInt(out, 1);
-            out.writeBytes(type.getBytes(StandardCharsets.US_ASCII));
+            out.appendBytes(name, 0, name.length);
             writeInt(out, (int) ((size + 8) >>> 32));
             writeInt(out, (int) (size + 8));
         } else {
             writeInt(out, (int) size);
-            out.writeBytes(type.getBytes(StandardCharsets.US_ASCII));
+            out.appendBytes(name, 0, name.length);
         }
-        out.writeBytes(payload);
     }
 
-    private static void writeInt(ByteArrayOutputStream out, int v) {
-        out.write(v >>> 24);
-        out.write(v >>> 16);
-        out.write(v >>> 8);
-        out.write(v);
+    private static void writeInt(JxlBitWriter out, int v) {
+        out.appendBytes(new byte[]{(byte) (v >>> 24), (byte) (v >>> 16), (byte) (v >>> 8), (byte) v}, 0, 4);
     }
 }

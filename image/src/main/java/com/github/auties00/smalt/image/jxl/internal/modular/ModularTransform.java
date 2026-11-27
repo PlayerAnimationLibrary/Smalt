@@ -163,14 +163,27 @@ final class ModularTransform {
     }
 
     /**
+     * {@return the exception that refuses, in a bounded stream, coding the lossless encoder does not write}
+     *
+     * @param what what the stream holds, as the object of "holds"
+     */
+    static MediaException.Unsupported unbounded(String what) {
+        return new MediaException.Unsupported("jpeg xl modular coding", "the JPEG XL modular stream holds " + what);
+    }
+
+    /**
      * Applies the transform forward to the channel list, as the encoder did.
      *
      * @param channels the channels, modified
      * @param nbMeta the number of leading meta channels
+     * @param bounded whether the transform is held to those the lossless encoder writes, the only ones a bounded
+     * {@link ModularImage} accepts
      * @return the new number of leading meta channels
      * @throws MediaException.Malformed if the transform does not fit the channels
+     * @throws MediaException.Unsupported if {@code bounded} is set and the transform is a squeeze, or a palette of
+     * meta channels, with delta entries or with more colors than its channels have pixels
      */
-    int applyForward(List<ModularChannel> channels, int nbMeta) {
+    int applyForward(List<ModularChannel> channels, int nbMeta, boolean bounded) {
         return switch (kind) {
             case RCT -> {
                 if ((long) beginC + 3 > channels.size()) {
@@ -204,11 +217,25 @@ final class ModularTransform {
                         throw new MediaException.Malformed("palette over channels of different sizes");
                     }
                 }
+                if (bounded) {
+                    if (beginC < nbMeta) {
+                        throw unbounded("a palette of meta channels");
+                    }
+                    if (nbDeltas != 0) {
+                        throw unbounded("a palette with delta entries");
+                    }
+                    if (nbColors > (long) first.width * first.height) {
+                        throw unbounded("a palette with more colors than its channels have pixels");
+                    }
+                }
                 channels.subList(beginC + 1, (int) end).clear();
                 channels.addFirst(new ModularChannel(nbColors, numC, -1, -1));
                 yield meta;
             }
             default -> {
+                if (bounded) {
+                    throw unbounded("a squeeze transform");
+                }
                 if (squeezeSteps.isEmpty()) {
                     squeezeSteps = defaultSqueeze(channels, nbMeta);
                 }

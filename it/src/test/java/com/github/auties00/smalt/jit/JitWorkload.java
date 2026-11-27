@@ -449,6 +449,10 @@ public final class JitWorkload {
             case "voice" -> AudioJitWorkloads.voiceCall(seconds(options, 6));
             case "jpegsend" -> ImageJitWorkloads.jpegSend(Integer.parseInt(options.getOrDefault("count", "2")));
             case "pngdec" -> ImageJitWorkloads.pngDecode(Integer.parseInt(options.getOrDefault("count", "2")));
+            case "pngdecinto" -> ImageJitWorkloads.pngDecodeInto(Integer.parseInt(options.getOrDefault("count", "2")));
+            case "jxldecinto" -> ImageJitWorkloads.jxlDecodeInto(Integer.parseInt(options.getOrDefault("count", "2")));
+            case "jxlencmem" -> ImageJitWorkloads.jxlEncodeFromMemory(
+                    Integer.parseInt(options.getOrDefault("count", "2")));
             case "gifdec" -> ImageJitWorkloads.gifDecode(Integer.parseInt(options.getOrDefault("count", "4")));
             case "convert" -> ImageJitWorkloads.convert(Integer.parseInt(options.getOrDefault("count", "2")));
             case "effects" -> ImageJitWorkloads.effects(Integer.parseInt(options.getOrDefault("count", "1")));

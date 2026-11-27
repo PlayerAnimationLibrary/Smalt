@@ -1,9 +1,12 @@
 package com.github.auties00.smalt.image.internal.zlib;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.zip.Adler32;
 import java.util.zip.DataFormatException;
 
@@ -12,11 +15,11 @@ import java.util.zip.DataFormatException;
  * interface of {@link java.util.zip.Inflater}: the caller supplies input in pieces and asks for
  * output in pieces.
  *
- * <p>The input is copied into an internal buffer and the output is produced into an internal
- * window of 32 KiB of history plus 256 KiB of new data, from which {@link #inflate} copies to the
- * caller. A stream that is malformed in any way {@link java.util.zip.Inflater} rejects is
- * rejected with a {@link DataFormatException}, at the point where the bytes before the error have
- * been produced. The Adler-32 check is made when the stream ends.
+ * <p>The input is read in place, and the output is produced into an internal window of 32 KiB of
+ * history plus 256 KiB of new data, from which {@link #inflate} copies to the caller. A stream that
+ * is malformed in any way {@link java.util.zip.Inflater} rejects is rejected with a
+ * {@link DataFormatException}, at the point where the bytes before the error have been produced.
+ * The Adler-32 check is made when the stream ends.
  *
  * <p>Instances are not thread-safe.
  *
@@ -25,13 +28,34 @@ import java.util.zip.DataFormatException;
  * a literal, or a length or distance base and its extra-bit count, in a table with an 11-bit
  * primary lookup for literals and lengths and an 8-bit one for distances (longer codes go through
  * second-level tables), and matches copied eight bytes at a time. A symbol is decoded only when
- * the whole symbol is in the input, so a stream may be fed in pieces of any size.
+ * the whole symbol is in the input, and the bytes of a header that the end of an input cuts off are
+ * kept and joined with the start of the next input in a heap array, so a stream may be fed in pieces
+ * of any size. The Huffman loop reads both kinds of memory when native input is joined there or when
+ * one JVM inflates heap and native input: a 4000x3000 PNG from native memory in 1697 chunks of 4 KiB
+ * decoded 4 percent slower than through upstream's copied input, and one stream inflated from each
+ * kind in turn took 8 percent longer than the two apart, while joining in native memory instead was
+ * as fast on native input but 2 percent slower on heap input.
  */
 public final class ZlibInflater {
     /**
      * The little-endian 64-bit view of byte arrays.
      */
     private static final VarHandle LONG = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+
+    /**
+     * A little-endian 64-bit value of the input at any offset.
+     */
+    private static final ValueLayout.OfLong INPUT_LONG =
+            ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+
+    /**
+     * The capacity of {@link #carry}, the longest unit decoded whole.
+     *
+     * @implNote This implementation sizes it for a dynamic block header, the longest unit, which takes at most 286
+     * bytes: 17 bits of block header and counts, 19 code length code lengths of 3 bits and 316 code lengths of at
+     * most 7 bits each, a repeat code taking at most 14 bits for 3 or more lengths.
+     */
+    private static final int CARRY = 286;
 
     /**
      * The window kept behind the output position for matches.
@@ -57,11 +81,6 @@ public final class ZlibInflater {
      * The decoding stops for a refill of the caller's output at this output position.
      */
     private static final int LIMIT = HISTORY + CHUNK;
-
-    /**
-     * The bytes after the input that the bit-buffer refill may read.
-     */
-    private static final int PADDING = 8;
 
     /**
      * The bits indexing the primary literal and length table.
@@ -214,19 +233,31 @@ public final class ZlibInflater {
     private static final int DONE = 5;
 
     /**
-     * The input bytes not yet loaded into the bit buffer, from {@link #inPos} to {@link #inEnd}.
+     * Holds the bytes of a unit that the end of an input cut off, followed by the start of the next input up to the
+     * rest of the unit.
      */
-    private byte[] in = new byte[4096 + PADDING];
+    private final MemorySegment carry = MemorySegment.ofArray(new byte[CARRY]);
 
     /**
-     * The index of the next input byte.
+     * The input whose bytes from {@link #inPos} to {@link #inEnd} are not yet loaded into the bit buffer: the
+     * caller's, or {@link #carry}.
      */
-    private int inPos;
+    private MemorySegment in = carry;
+
+    /**
+     * The offset of the next input byte.
+     */
+    private long inPos;
 
     /**
      * The end of the valid input.
      */
-    private int inEnd;
+    private long inEnd;
+
+    /**
+     * The rest of the caller's input after its start joined into {@link #carry}, or {@code null}.
+     */
+    private MemorySegment pending;
 
     /**
      * The bit buffer, least significant bit first.
@@ -337,7 +368,7 @@ public final class ZlibInflater {
     /**
      * The input position saved at the start of a unit.
      */
-    private int savedPos;
+    private long savedPos;
 
     /**
      * Constructs a decompressor for a zlib stream: header, deflate data and Adler-32 trailer.
@@ -350,8 +381,10 @@ public final class ZlibInflater {
      * Prepares for a new stream, discarding all buffered input and output.
      */
     public void reset() {
+        in = carry;
         inPos = 0;
         inEnd = 0;
+        pending = null;
         bitBuf = 0;
         bitCount = 0;
         outPos = HISTORY;
@@ -366,36 +399,84 @@ public final class ZlibInflater {
     }
 
     /**
-     * Supplies more input. The bytes are copied; the previous input must have been consumed
-     * as far as the decompressor is able to, which is the case when {@link #needsInput()} is
-     * {@code true}.
+     * Supplies more input from an array, as {@link #setInput(MemorySegment)} does.
      *
      * @param data the compressed bytes
      * @param offset the index of the first byte
      * @param length the number of bytes
+     * @throws IllegalStateException if the previous input is not consumed yet
+     * @throws IndexOutOfBoundsException if the range is not inside the array
      */
     public void setInput(byte[] data, int offset, int length) {
-        var remaining = inEnd - inPos;
-        var needed = remaining + length + PADDING;
-        if (in.length < needed) {
-            var grown = new byte[Math.max(needed, in.length * 2)];
-            System.arraycopy(in, inPos, grown, 0, remaining);
-            in = grown;
-        } else if (inPos > 0) {
-            System.arraycopy(in, inPos, in, 0, remaining);
+        setInput(MemorySegment.ofArray(data).asSlice(offset, length));
+    }
+
+    /**
+     * Supplies more input, which is read in place: its bytes must not change until the
+     * decompressor has consumed them, which is the case when {@link #needsInput()} is
+     * {@code true} or after {@link #reset()}. The previous input must have been consumed as far as
+     * the decompressor is able to, which is the case at those same points.
+     *
+     * @param data the compressed bytes
+     * @throws NullPointerException if {@code data} is {@code null}
+     * @throws IllegalStateException if the previous input is not consumed yet
+     */
+    public void setInput(MemorySegment data) {
+        Objects.requireNonNull(data, "data");
+        if (pending != null || (inPos < inEnd && in != carry)) {
+            throw new IllegalStateException("the previous input is not consumed yet");
         }
-        System.arraycopy(data, offset, in, remaining, length);
-        inPos = 0;
-        inEnd = remaining + length;
-        Arrays.fill(in, inEnd, inEnd + PADDING, (byte) 0);
+        pending = data;
+        advance();
         starved = false;
+    }
+
+    /**
+     * Moves the decoding onto the pending input: straight onto it when every byte of the current
+     * input is loaded, otherwise onto {@link #carry}, holding the bytes left followed by the start
+     * of the pending input.
+     */
+    private void advance() {
+        var left = inEnd - inPos;
+        if (left == 0) {
+            in = pending;
+            inPos = 0;
+            inEnd = pending.byteSize();
+            pending = null;
+            return;
+        }
+        // the bytes left begin a unit that runs on into the pending input; the copy within the carry may overlap
+        if (in != carry || inPos != 0) {
+            MemorySegment.copy(in, inPos, carry, 0, left);
+        }
+        var start = Math.min(pending.byteSize(), CARRY - left);
+        MemorySegment.copy(pending, 0, carry, left, start);
+        in = carry;
+        inPos = 0;
+        inEnd = left + start;
+        pending = start == pending.byteSize() ? null : pending.asSlice(start);
+    }
+
+    /**
+     * Moves the bytes left of an input the decoding starved on into {@link #carry}, before the
+     * caller may change the input.
+     */
+    private void keep() {
+        var left = inEnd - inPos;
+        if (left > 0 && in != carry) {
+            MemorySegment.copy(in, inPos, carry, 0, left);
+            in = carry;
+            inPos = 0;
+            inEnd = left;
+        }
     }
 
     /**
      * {@return the number of input bytes not yet loaded into the bit buffer}
      */
     public int getRemaining() {
-        return inEnd - inPos;
+        var pendingBytes = pending == null ? 0 : pending.byteSize();
+        return (int) Math.min(Integer.MAX_VALUE, inEnd - inPos + pendingBytes);
     }
 
     /**
@@ -403,7 +484,7 @@ public final class ZlibInflater {
      * handed out and the input is exhausted before the end of the stream}
      */
     public boolean needsInput() {
-        return starved && readPos == outPos && state != DONE;
+        return starved && pending == null && readPos == outPos && state != DONE;
     }
 
     /**
@@ -418,6 +499,13 @@ public final class ZlibInflater {
      */
     public boolean finished() {
         return state == DONE && readPos == outPos;
+    }
+
+    /**
+     * {@return whether the stream has ended, all its output was handed out, and no input byte is left after it}
+     */
+    public boolean finishedAtInputEnd() {
+        return finished() && bitCount == 0 && getRemaining() == 0;
     }
 
     /**
@@ -445,6 +533,10 @@ public final class ZlibInflater {
                 total += count;
                 continue;
             }
+            if (starved && pending != null) {
+                advance();
+                starved = false;
+            }
             if (state == DONE || dictionary || starved) {
                 break;
             }
@@ -455,6 +547,9 @@ public final class ZlibInflater {
                 histStart = 0;
             }
             decode();
+        }
+        if (starved && pending == null) {
+            keep();
         }
         return total;
     }
@@ -527,7 +622,7 @@ public final class ZlibInflater {
         var pos = inPos;
         var end = inEnd;
         while (count <= 55 && pos < end) {
-            bits |= (in[pos++] & 0xFFL) << count;
+            bits |= (in.get(ValueLayout.JAVA_BYTE, pos++) & 0xFFL) << count;
             count += 8;
         }
         bitBuf = bits;
@@ -752,9 +847,9 @@ public final class ZlibInflater {
         }
         if (storedLeft > 0 && bitCount == 0) {
             bitBuf = 0;
-            var count = Math.min(Math.min(storedLeft, inEnd - inPos), LIMIT + 1 - outPos);
+            var count = (int) Math.min(Math.min(storedLeft, inEnd - inPos), LIMIT + 1 - outPos);
             if (count > 0) {
-                System.arraycopy(in, inPos, out, outPos, count);
+                MemorySegment.copy(in, ValueLayout.JAVA_BYTE, inPos, out, outPos, count);
                 inPos += count;
                 outPos += count;
                 storedLeft -= count;
@@ -822,7 +917,7 @@ public final class ZlibInflater {
         var ended = false;
         try {
             while (ip <= fastIn && op <= LIMIT) {
-                bb |= (long) LONG.get(in, ip) << bc;
+                bb |= in.get(INPUT_LONG, ip) << bc;
                 ip += (63 - bc) >>> 3;
                 bc |= 56;
                 var e = lit[(int) bb & LIT_MASK];
@@ -886,7 +981,7 @@ public final class ZlibInflater {
             if (!ended) {
                 while (op <= LIMIT) {
                     while (bc <= 55 && ip < inEnd) {
-                        bb |= (in[ip++] & 0xFFL) << bc;
+                        bb |= (in.get(ValueLayout.JAVA_BYTE, ip++) & 0xFFL) << bc;
                         bc += 8;
                     }
                     var saveBits = bb;

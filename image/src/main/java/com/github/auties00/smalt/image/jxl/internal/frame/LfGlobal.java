@@ -45,6 +45,27 @@ public record LfGlobal(Patches patches, Splines splines, float[] noise, float[] 
      * @throws MediaException.LimitExceeded if it exceeds the limits
      */
     public static LfGlobal read(JxlBitReader br, ImageHeader image, FrameHeader frame, MediaLimits limits) {
+        return read(br, image, frame, limits, false);
+    }
+
+    /**
+     * Reads the section, optionally holding its modular coding to what the lossless encoder writes.
+     *
+     * @param br the bitstream
+     * @param image the image header
+     * @param frame the frame header; a bounded one has no patches, splines or noise
+     * @param limits the resource bounds
+     * @param bounded whether the global tree and the global modular image are bounded, as
+     * {@link MaTree#read(JxlBitReader, long, boolean)} and
+     * {@link ModularImage#read(JxlBitReader, java.util.List, MaTree, int, MediaLimits, boolean, boolean)} describe,
+     * the tree to the nodes {@link MaTree#nodeLimit(long, int, int, boolean)} allows a bounded frame as well
+     * @return the section
+     * @throws MediaException.Malformed if the section is invalid
+     * @throws MediaException.Unsupported if {@code bounded} is set and the modular coding is not bounded
+     * @throws MediaException.LimitExceeded if it exceeds the limits
+     */
+    public static LfGlobal read(JxlBitReader br, ImageHeader image, FrameHeader frame, MediaLimits limits,
+                                boolean bounded) {
         Patches patches = null;
         if (frame.hasFlag(FrameHeader.FLAG_PATCHES)) {
             patches = Patches.read(br, image, frame);
@@ -86,10 +107,11 @@ public record LfGlobal(Patches patches, Splines splines, float[] noise, float[] 
         }
         var colorChannels = frame.encodedColorChannels;
         var numEc = image.extraChannels().size();
-        var maxNodes = Math.min(1L << 22, 1024 + (long) frame.width * frame.height * (colorChannels + numEc) / 16);
+        var maxNodes = MaTree.nodeLimit((long) frame.width * frame.height * (colorChannels + numEc),
+                frame.numGroups(), colorChannels + numEc, bounded);
         MaTree globalTree = null;
         if (br.readBool()) {
-            globalTree = MaTree.read(br, maxNodes);
+            globalTree = MaTree.read(br, maxNodes, bounded);
         }
         var channels = new ArrayList<ModularChannel>();
         var colorWidth = frame.colorWidth();
@@ -119,7 +141,8 @@ public record LfGlobal(Patches patches, Splines splines, float[] noise, float[] 
         ModularImage modular = null;
         var globalEnd = 0;
         if (!channels.isEmpty()) {
-            modular = ModularImage.read(br, channels, globalTree, image.bitDepth().bitsPerSample(), limits, true);
+            modular = ModularImage.read(br, channels, globalTree, image.bitDepth().bitsPerSample(), limits, true,
+                    bounded);
             globalEnd = modular.globalPrefix(frame.groupDim());
             modular.decode(br, 0, globalEnd);
         }

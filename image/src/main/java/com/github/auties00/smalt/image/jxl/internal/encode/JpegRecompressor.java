@@ -107,18 +107,20 @@ public final class JpegRecompressor {
         }
         var header = new ImageHeader(reader.width, reader.height, orientation, 0, 0, 0, 0, null, BitDepth.DEFAULT,
                 true, List.of(), false, encoding, ImageHeader.ToneMapping.DEFAULT, ImageHeader.OpsinInverse.DEFAULT,
-                UpsamplingWeights.UP2, UpsamplingWeights.UP4, UpsamplingWeights.UP8);
-        var out = new JxlBitWriter(jpeg.length);
-        HeaderWriter.writeImageHeader(out, header);
+                UpsamplingWeights.UP2, UpsamplingWeights.UP4, UpsamplingWeights.UP8, false);
+        var out = new BitWriterChain(4096);
+        var headers = out.tail();
+        HeaderWriter.writeImageHeader(headers, header);
         if (jbrd.icc != null) {
-            IccWriter.write(out, jbrd.icc);
+            IccWriter.write(headers, jbrd.icc);
         }
-        out.zeroPadToByte();
+        headers.zeroPadToByte();
         var streams = new ArrayList<>(vd.modularStreams());
         var settings = new ArrayList<>(vd.treeSettings(effort, true));
         var first = settings.removeFirst();
         settings.addFirst(new ModularEncoder.TreeSettings(0, first.kind(), first.predictors(), first.properties(),
-                first.maxPropertyValues(), first.nodeThreshold(), first.sampleFraction(), first.fastDecodeMultiplier()));
+                first.maxPropertyValues(), first.nodeThreshold(), first.sampleFraction(), first.fastDecodeMultiplier(),
+                first.maxNodes()));
         var modular = ModularEncoder.encode(streams, settings,
                 com.github.auties00.smalt.image.jxl.internal.encode.EntropyEncoder.Params.forEffort(effort, true));
         vd.tokenizeHf(EntropyEncoder.Params.forEffort(effort, false));
@@ -150,9 +152,8 @@ public final class JpegRecompressor {
             sections.add(w);
         }
         CodestreamWriter.writeFrame(out, frame, header, sections, vd.numGroups(), 1);
-        var codestream = out.toByteArray();
-        var level = CodestreamWriter.level(codestream, jbrd.icc == null ? 0 : jbrd.icc.length);
-        return CodestreamWriter.container(codestream, jbrd.exif, jbrd.xmp, level, null, payload);
+        var level = CodestreamWriter.level(header, jbrd.icc == null ? 0 : jbrd.icc.length);
+        return CodestreamWriter.container(out, jbrd.exif, jbrd.xmp, level, null, payload).toByteArray();
     }
 
     private static int mode(int h, int v) {

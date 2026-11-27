@@ -32,6 +32,21 @@ public record Toc(long[] offsets, int[] sizes, long end) {
      * @throws MediaException.Malformed if the table is invalid
      */
     public static Toc read(JxlBitReader br, FrameHeader header, long frameOffset) {
+        return read(br, header, frameOffset, true);
+    }
+
+    /**
+     * Reads the table of contents, optionally refusing one whose sections are stored in a permuted order.
+     *
+     * @param br the bitstream, positioned after the frame header
+     * @param header the frame header
+     * @param frameOffset the byte offset of the bitstream's range within the codestream
+     * @param permutable whether the sections may be stored in a permuted order
+     * @return the table
+     * @throws MediaException.Malformed if the table is invalid
+     * @throws MediaException.Unsupported if the sections are permuted and {@code permutable} is not set
+     */
+    public static Toc read(JxlBitReader br, FrameHeader header, long frameOffset, boolean permutable) {
         var numGroups = header.numGroups();
         var numPasses = header.numPasses;
         long count = numGroups == 1 && numPasses == 1 ? 1 : 1L + header.numLfGroups() + 1 + (long) numGroups * numPasses;
@@ -41,6 +56,10 @@ public record Toc(long[] offsets, int[] sizes, long end) {
         var entries = (int) count;
         int[] permutation = null;
         if (br.readBool()) {
+            if (!permutable) {
+                throw new MediaException.Unsupported("jpeg xl toc permutation",
+                        "the sections of the JPEG XL frame are stored in a permuted order");
+            }
             var decoder = EntropyDecoder.read(br, 8);
             decoder.begin(br);
             permutation = Permutations.read(br, decoder, entries, 0);

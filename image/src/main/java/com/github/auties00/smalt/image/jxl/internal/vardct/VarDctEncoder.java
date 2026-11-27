@@ -1388,7 +1388,7 @@ public final class VarDctEncoder {
             var predictors = effort >= 9 ? allPredictors() : new int[]{6, 5};
             list.add(new ModularEncoder.TreeSettings(1, ModularEncoder.TREE_LEARN, predictors,
                     new int[]{0, 15, 9, 10, 11, 12, 13, 14, 2, 3, 4, 5, 6, 7, 8}, effort >= 9 ? 256 : 96,
-                    82 + 14 * (10 - effort), 0.5f, 1.0f));
+                    82 + 14 * (10 - effort), 0.5f, 1.0f, Integer.MAX_VALUE));
         } else {
             list.add(ModularEncoder.TreeSettings.fixed(1, ModularEncoder.TREE_WP_FIXED));
         }
@@ -1401,7 +1401,7 @@ public final class VarDctEncoder {
             list.add(ModularEncoder.TreeSettings.fixed(1 + 2 * numLf, ModularEncoder.TREE_AC_META));
         }
         list.add(new ModularEncoder.TreeSettings(1 + 3 * numLf, ModularEncoder.TREE_LEARN, new int[]{5},
-                new int[]{0, 2, 3}, 16, 96, 1.0f, 1.0f));
+                new int[]{0, 2, 3}, 16, 96, 1.0f, 1.0f, Integer.MAX_VALUE));
         return list;
     }
 

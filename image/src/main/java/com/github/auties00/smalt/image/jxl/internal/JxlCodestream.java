@@ -4,15 +4,19 @@ package com.github.auties00.smalt.image.jxl.internal;
 
 import com.github.auties00.smalt.MediaException;
 import com.github.auties00.smalt.MediaLimits;
+import com.github.auties00.smalt.image.ImageDecoderOptions;
 import com.github.auties00.smalt.image.jxl.internal.bitstream.JxlBitReader;
 import com.github.auties00.smalt.image.jxl.internal.bitstream.JxlContainer;
 import com.github.auties00.smalt.image.jxl.internal.color.IccStream;
 import com.github.auties00.smalt.image.jxl.internal.frame.DecodedFrame;
 import com.github.auties00.smalt.image.jxl.internal.frame.FrameDecoder;
 import com.github.auties00.smalt.image.jxl.internal.frame.Sections;
+import com.github.auties00.smalt.image.jxl.internal.header.BitDepth;
+import com.github.auties00.smalt.image.jxl.internal.header.ExtraChannelInfo;
 import com.github.auties00.smalt.image.jxl.internal.header.FrameHeader;
 import com.github.auties00.smalt.image.jxl.internal.header.ImageHeader;
 import com.github.auties00.smalt.image.jxl.internal.header.Toc;
+import com.github.auties00.smalt.image.jxl.internal.header.UpsamplingWeights;
 import com.github.auties00.smalt.image.jxl.internal.render.Blending;
 import com.github.auties00.smalt.image.jxl.internal.render.FrameImage;
 import com.github.auties00.smalt.image.jxl.internal.render.FrameRenderer;
@@ -20,6 +24,7 @@ import com.github.auties00.smalt.image.jxl.internal.render.SpotColors;
 import com.github.auties00.smalt.internal.limits.LimitChecks;
 import com.github.auties00.smalt.internal.task.ParallelBands;
 
+import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -33,7 +38,9 @@ import java.util.List;
  * space, until the last frame. {@link #decodePreview()} decodes the preview frame and
  * {@link #decodeReduced(int)} the first displayed frame from fewer passes, both without disturbing the frame
  * sequence. With {@link #setRenderSpotColors(boolean)} the displayed canvases have their spot colors
- * composited, as {@link SpotColors} describes. Instances are not thread-safe.
+ * composited, as {@link SpotColors} describes. A decoder that {@link #open(MemorySegment, ImageDecoderOptions, int)}
+ * opens for an exact or a bounded decode refuses, there and in {@link #nextKeyframe()}, what those options refuse; its
+ * other methods do not. Instances are not thread-safe.
  */
 public final class JxlCodestream {
     /**
@@ -107,6 +114,16 @@ public final class JxlCodestream {
     private boolean renderSpotColors;
 
     /**
+     * Whether {@link #nextKeyframe()} refuses a frame that is not the only one or holds more than its image.
+     */
+    private final boolean exact;
+
+    /**
+     * Whether {@link #nextKeyframe()} refuses a frame coded otherwise than the lossless encoder codes one.
+     */
+    private final boolean bounded;
+
+    /**
      * Holds a displayed frame.
      *
      * @param canvas the canvas after the frame, the size of the image, in the output color space
@@ -147,9 +164,11 @@ public final class JxlCodestream {
      * @param previewFrame the offset of the preview frame, or -1
      * @param firstFrame the offset of the first frame after the preview
      * @param limits the resource bounds
+     * @param exact whether the frame must be the only one and hold nothing but its image
+     * @param bounded whether frames must be coded as the lossless encoder codes them
      */
     private JxlCodestream(JxlContainer container, ImageHeader header, byte[] icc, long previewFrame, long firstFrame,
-                          MediaLimits limits) {
+                          MediaLimits limits, boolean exact, boolean bounded) {
         this.container = container;
         this.header = header;
         this.icc = icc;
@@ -157,19 +176,34 @@ public final class JxlCodestream {
         this.firstFrame = firstFrame;
         this.nextFrame = firstFrame;
         this.limits = limits;
+        this.exact = exact;
+        this.bounded = bounded;
     }
 
     /**
-     * Opens a file: parses the container, the image header and the ICC profile, and skips the
-     * preview frame.
+     * Opens a file held in an array, as {@link #open(MemorySegment, MediaLimits)} opens it.
      *
-     * @param file the whole file
+     * @param file the whole file; it must not change while the decoder is in use
      * @param limits the resource bounds
      * @return the decoder, positioned at the first frame
      * @throws MediaException.Malformed if the headers are invalid
      * @throws MediaException.LimitExceeded if the image exceeds the limits
      */
     public static JxlCodestream open(byte[] file, MediaLimits limits) {
+        return open(MemorySegment.ofArray(file), limits);
+    }
+
+    /**
+     * Opens a file: parses the container, the image header and the ICC profile, and skips the
+     * preview frame.
+     *
+     * @param file the whole file, read in place; it must not change while the decoder is in use
+     * @param limits the resource bounds
+     * @return the decoder, positioned at the first frame
+     * @throws MediaException.Malformed if the headers are invalid
+     * @throws MediaException.LimitExceeded if the file is 2 GiB or larger, or the image exceeds the limits
+     */
+    public static JxlCodestream open(MemorySegment file, MediaLimits limits) {
         return open(JxlContainer.parse(file, limits), limits);
     }
 
@@ -184,12 +218,55 @@ public final class JxlCodestream {
      * @throws MediaException.LimitExceeded if the image exceeds the limits
      */
     public static JxlCodestream open(JxlContainer container, MediaLimits limits) {
-        var br = new JxlBitReader(container.codestream(), container.codestreamOffset(), container.codestreamLength());
+        return open(container, limits, false, 0, false);
+    }
+
+    /**
+     * Opens a file for a decode under options, as {@link #open(MemorySegment, MediaLimits)} opens it under their
+     * limits, refusing what {@link ImageDecoderOptions#exact()} and {@link ImageDecoderOptions#boundedWork()} refuse.
+     *
+     * <p>The file is refused from its image header, before the ICC profile or the preview frame is read, and each
+     * frame from its frame header when {@link #nextKeyframe()} comes to it, before it is decoded; only the sections
+     * of an exact frame are checked once decoded, as {@link Sections#requireRead()} checks them.
+     *
+     * @param file the whole file, read in place; it must not change while the decoder is in use
+     * @param options the limits and the exact and bounded-work choices; the other options are ignored
+     * @param depth the sample depth, in bits, of the pixels the decode returns, which an exact image does not exceed
+     * @return the decoder, positioned at the first frame
+     * @throws MediaException.Malformed if the headers are invalid
+     * @throws MediaException.Unsupported if the options refuse the file
+     * @throws MediaException.LimitExceeded if the file is 2 GiB or larger, or the image exceeds the limits
+     */
+    public static JxlCodestream open(MemorySegment file, ImageDecoderOptions options, int depth) {
+        var limits = options.limits();
+        return open(JxlContainer.parse(file, limits), limits, options.exact(), depth, options.boundedWork());
+    }
+
+    /**
+     * Opens a parsed file, optionally as an exact or a bounded one.
+     *
+     * @param container the parsed file
+     * @param limits the resource bounds
+     * @param exact whether the file must hold nothing but its image
+     * @param depth the sample depth, in bits, that the samples of an exact image do not exceed
+     * @param bounded whether the image must be coded as the lossless encoder codes one
+     * @return the decoder, positioned at the first frame
+     */
+    private static JxlCodestream open(JxlContainer container, MediaLimits limits, boolean exact, int depth,
+                                      boolean bounded) {
+        var codestream = container.codestream();
+        var br = new JxlBitReader(codestream, 0, (int) codestream.byteSize());
         var header = ImageHeader.read(br);
         LimitChecks.checkPicture(limits, header.width(), header.height());
         LimitChecks.checkChannels(limits, header.extraChannels().size() + 3);
         if (header.animation() == null) {
             LimitChecks.checkFrames(limits, 1);
+        }
+        if (exact) {
+            requireExact(container, header, depth);
+        }
+        if (bounded) {
+            requireBounded(header);
         }
         byte[] icc = null;
         if (header.colorEncoding().wantIcc()) {
@@ -205,7 +282,7 @@ public final class JxlCodestream {
             var toc = Toc.read(br, frame, 0);
             offset = toc.end();
         }
-        return new JxlCodestream(container, header, icc, preview, offset, limits);
+        return new JxlCodestream(container, header, icc, preview, offset, limits, exact, bounded);
     }
 
     /**
@@ -255,6 +332,168 @@ public final class JxlCodestream {
      */
     public void setRenderSpotColors(boolean render) {
         this.renderSpotColors = render;
+    }
+
+    /**
+     * Checks, from its image header, that a file holds no more than its image, as
+     * {@link ImageDecoderOptions#exact()} describes; {@link #requireSoleFrame(FrameHeader, Toc)} checks its frame.
+     *
+     * @param container the parsed file
+     * @param header the image header
+     * @param depth the sample depth, in bits, of the pixels the decode returns
+     * @throws MediaException.Unsupported if the file is a container, or the image header has an ICC profile, a
+     * preview frame, an animation, an intrinsic size, upsampling weights other than the default ones, extensions,
+     * extra channels other than one unnamed alpha channel, floating-point samples or samples deeper than
+     * {@code depth} bits
+     */
+    private static void requireExact(JxlContainer container, ImageHeader header, int depth) {
+        if (!container.bare()) {
+            throw refusal("container", "the JPEG XL file is a container, not a bare codestream");
+        }
+        if (header.colorEncoding().wantIcc()) {
+            throw refusal("icc profile", "the JPEG XL image has an ICC profile");
+        }
+        if (header.previewWidth() > 0) {
+            throw refusal("preview", "the JPEG XL image has a preview frame");
+        }
+        if (header.animation() != null) {
+            throw refusal("animation", "the JPEG XL image has an animation header");
+        }
+        if (header.intrinsicWidth() != 0 || header.intrinsicHeight() != 0) {
+            throw refusal("intrinsic size", "the JPEG XL image has an intrinsic size");
+        }
+        // no default weight is a binary16 value, so weights a header stores never equal the default ones
+        if (!Arrays.equals(header.upsampling2(), UpsamplingWeights.UP2)
+                || !Arrays.equals(header.upsampling4(), UpsamplingWeights.UP4)
+                || !Arrays.equals(header.upsampling8(), UpsamplingWeights.UP8)) {
+            throw refusal("upsampling weights", "the JPEG XL image has upsampling weights of its own");
+        }
+        if (header.extended()) {
+            throw refusal("extensions", "the JPEG XL image header has extensions");
+        }
+        var channels = header.extraChannels();
+        var alpha = channels.isEmpty() ? null : channels.getFirst();
+        if (channels.size() > 1
+                || alpha != null && (alpha.type() != ExtraChannelInfo.TYPE_ALPHA || !alpha.name().isEmpty())) {
+            throw refusal("extra channels",
+                    "the JPEG XL image has extra channels other than one unnamed alpha channel");
+        }
+        if (deeper(header.bitDepth(), depth) || alpha != null && deeper(alpha.bitDepth(), depth)) {
+            throw refusal("sample depth", "the JPEG XL image has samples deeper than the " + depth + " bits decoded");
+        }
+    }
+
+    /**
+     * Checks, from its image header, that an image is one the lossless encoder writes, as
+     * {@link ImageDecoderOptions#boundedWork()} describes; {@link #requireBoundedFrame(FrameHeader)} checks its
+     * frames.
+     *
+     * @param header the image header
+     * @throws MediaException.Unsupported if the image has an ICC profile, a preview frame, XYB color or a subsampled
+     * extra channel
+     */
+    private static void requireBounded(ImageHeader header) {
+        if (header.colorEncoding().wantIcc()) {
+            throw refusal("icc profile", "the JPEG XL image has an ICC profile");
+        }
+        if (header.previewWidth() > 0) {
+            throw refusal("preview", "the JPEG XL image has a preview frame");
+        }
+        if (header.xybEncoded()) {
+            throw refusal("xyb", "the JPEG XL image is XYB encoded");
+        }
+        for (var channel : header.extraChannels()) {
+            if (channel.dimShift() != 0) {
+                throw refusal("subsampling", "the JPEG XL image has a subsampled extra channel");
+            }
+        }
+    }
+
+    /**
+     * Checks, from its header, that a frame is coded with the tools the lossless encoder uses: the modular ones,
+     * in one pass and in groups of the size it writes, with nothing added to or filtered from the samples they
+     * decode.
+     *
+     * @param frame the frame header
+     * @throws MediaException.Unsupported if the frame is an LF frame, uses one, or is coded with VarDCT, YCbCr,
+     * upsampling, a restoration filter, noise, splines, patches, more than one pass or groups of another size
+     */
+    private static void requireBoundedFrame(FrameHeader frame) {
+        if (frame.frameType == FrameHeader.LF_FRAME) {
+            throw refusal("lf frame", "the JPEG XL frame is an LF frame");
+        }
+        if (frame.encoding != FrameHeader.MODULAR) {
+            throw refusal("vardct", "the JPEG XL frame is coded with VarDCT");
+        }
+        if (frame.doYCbCr) {
+            throw refusal("ycbcr", "the JPEG XL frame is coded in YCbCr");
+        }
+        if ((frame.flags & (FrameHeader.FLAG_NOISE | FrameHeader.FLAG_PATCHES | FrameHeader.FLAG_SPLINES
+                | FrameHeader.FLAG_USE_LF_FRAME)) != 0) {
+            throw refusal("synthesis", "the JPEG XL frame has noise, splines or patches, or uses an LF frame");
+        }
+        var upsampled = frame.upsampling != 1;
+        for (var factor : frame.ecUpsampling) {
+            upsampled |= factor != 1;
+        }
+        if (upsampled) {
+            throw refusal("upsampling", "the JPEG XL frame is upsampled");
+        }
+        if (frame.gaborWeights != null || frame.epf != null) {
+            throw refusal("restoration filter", "the JPEG XL frame has a restoration filter");
+        }
+        if (frame.numPasses != 1) {
+            throw refusal("passes", "the JPEG XL frame has more than one pass");
+        }
+        if (frame.groupSizeShift != FrameHeader.LOSSLESS_GROUP_SIZE_SHIFT) {
+            throw refusal("group size", "the JPEG XL frame has groups of " + frame.groupDim() + " pixels");
+        }
+    }
+
+    /**
+     * {@return whether samples of a depth are floating-point or deeper than a number of bits}
+     *
+     * @param sample the sample depth
+     * @param depth the number of bits
+     */
+    private static boolean deeper(BitDepth sample, int depth) {
+        return sample.floatSample() || sample.bitsPerSample() > depth;
+    }
+
+    /**
+     * Checks that a frame is the only frame of the codestream and holds nothing but its image, apart from its sections,
+     * as {@link ImageDecoderOptions#exact()} describes.
+     *
+     * @param frame the frame header
+     * @param toc the table of contents of the frame
+     * @throws MediaException.Unsupported if it is not
+     */
+    private void requireSoleFrame(FrameHeader frame, Toc toc) {
+        if (!frame.isLast || !frame.isNormalFrame()) {
+            throw refusal("frames", "the JPEG XL codestream has more than one frame");
+        }
+        if (frame.haveCrop) {
+            throw refusal("crop", "the JPEG XL frame is cropped");
+        }
+        if (!frame.name.isEmpty()) {
+            throw refusal("frame name", "the JPEG XL frame is named");
+        }
+        if (frame.extended) {
+            throw refusal("extensions", "the JPEG XL frame header has extensions");
+        }
+        if (toc.end() != container.codestream().byteSize()) {
+            throw refusal("trailing data", "the JPEG XL codestream goes on after its frame");
+        }
+    }
+
+    /**
+     * {@return the exception that refuses a codestream for an exact or a bounded decode}
+     *
+     * @param what the short name of what the codestream holds
+     * @param message the detail message
+     */
+    private static MediaException.Unsupported refusal(String what, String message) {
+        return new MediaException.Unsupported("jpeg xl " + what, message);
     }
 
     /**
@@ -340,12 +579,12 @@ public final class JxlCodestream {
      * @throws MediaException.Malformed if the offset is past the codestream
      */
     private JxlBitReader readerAt(long offset) {
-        var length = container.codestreamLength();
+        var codestream = container.codestream();
+        var length = codestream.byteSize();
         if (offset > length) {
             throw new MediaException.Malformed("truncated JPEG XL codestream");
         }
-        return new JxlBitReader(container.codestream(), container.codestreamOffset() + (int) offset,
-                length - (int) offset);
+        return new JxlBitReader(codestream, (int) offset, (int) (length - offset));
     }
 
     /**
@@ -362,8 +601,7 @@ public final class JxlCodestream {
         if (frame.hasFlag(FrameHeader.FLAG_USE_LF_FRAME)) {
             throw new MediaException.Malformed("a recompressed JPEG frame cannot use an LF frame");
         }
-        var sections = new Sections(container.codestream(), container.codestreamOffset(), container.codestreamLength(),
-                toc, frame);
+        var sections = new Sections(container.codestream(), toc, frame);
         return FrameDecoder.decode(sections, header, frame, null, 0, 0, limits, true);
     }
 
@@ -391,8 +629,7 @@ public final class JxlCodestream {
                 throw new MediaException.Malformed("a JPEG XL preview frame must replace a whole canvas on its own");
             }
         }
-        var sections = new Sections(container.codestream(), container.codestreamOffset(), container.codestreamLength(),
-                toc, frame);
+        var sections = new Sections(container.codestream(), toc, frame);
         var decoded = FrameDecoder.decode(sections, header, frame, null, 0, 0, limits);
         var spotsLinear = renderSpotColors && SpotColors.present(header) && SpotColors.linear(header, frame);
         // The preview is counted as an invisible frame: its noise is seeded with no visible frame before it.
@@ -468,8 +705,8 @@ public final class JxlCodestream {
     }
 
     /**
-     * {@return the largest number of frames a scan for the first displayed frame reads, as the frame counts of
-     * the decoder bound them}
+     * {@return the largest number of frames the decoder reads from the start of the codestream, as the frame counts
+     * of the decoder bound them}
      */
     private long frameBound() {
         return limits.maxFrames() * 4L + 16;
@@ -548,8 +785,7 @@ public final class JxlCodestream {
                 var br = readerAt(nextFrame);
                 var frame = FrameHeader.read(br, header, false);
                 var toc = Toc.read(br, frame, nextFrame);
-                var sections = new Sections(container.codestream(), container.codestreamOffset(),
-                        container.codestreamLength(), toc, frame);
+                var sections = new Sections(container.codestream(), toc, frame);
                 nextFrame = toc.end();
                 finished = frame.isLast;
                 var lf = lfPlanes(frame);
@@ -694,22 +930,36 @@ public final class JxlCodestream {
      *
      * @return the displayed frame, or {@code null} after the last frame
      * @throws MediaException.Malformed if a frame is invalid
-     * @throws MediaException.LimitExceeded if a frame exceeds the limits
+     * @throws MediaException.Unsupported if the decoder was opened for an exact or a bounded decode that refuses a
+     * frame
+     * @throws MediaException.LimitExceeded if a frame or the number of frames exceeds the limits
      */
     public Keyframe nextKeyframe() {
         while (!finished) {
+            if (frameIndex >= frameBound()) {
+                throw new MediaException.LimitExceeded("too many JPEG XL frames");
+            }
             var br = readerAt(nextFrame);
             var frame = FrameHeader.read(br, header, false);
-            var toc = Toc.read(br, frame, nextFrame);
-            var sections = new Sections(container.codestream(), container.codestreamOffset(),
-                    container.codestreamLength(), toc, frame);
+            if (bounded) {
+                requireBoundedFrame(frame);
+            }
+            var toc = Toc.read(br, frame, nextFrame, !bounded);
+            if (exact) {
+                requireSoleFrame(frame, toc);
+            }
+            var sections = new Sections(container.codestream(), toc, frame);
             nextFrame = toc.end();
             if (frame.isLast) {
                 finished = true;
             }
             var lf = lfPlanes(frame);
-            var decoded = FrameDecoder.decode(sections, header, frame, lf == null ? null : lf.planes,
+            var decoded = bounded ? FrameDecoder.decodeBounded(sections, header, frame, limits)
+                    : FrameDecoder.decode(sections, header, frame, lf == null ? null : lf.planes,
                     lf == null ? 0 : lf.width, lf == null ? 0 : lf.height, limits);
+            if (exact) {
+                sections.requireRead();
+            }
             var keyframe = frame.isKeyframe();
             long visible = keyframes + (keyframe ? 1 : 0);
             long invisible = keyframe ? 0 : invisibleCount();

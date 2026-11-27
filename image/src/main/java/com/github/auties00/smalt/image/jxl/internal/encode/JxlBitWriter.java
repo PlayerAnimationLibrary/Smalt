@@ -1,5 +1,8 @@
 package com.github.auties00.smalt.image.jxl.internal.encode;
 
+import com.github.auties00.smalt.io.MediaSink;
+
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 /**
@@ -212,16 +215,50 @@ public final class JxlBitWriter {
     }
 
     /**
+     * {@return the number of bytes written so far, the last one zero-padded}
+     */
+    public int byteLength() {
+        return (int) ((bits + 7) >>> 3);
+    }
+
+    /**
      * Returns the bytes written so far, the last one zero-padded.
      *
-     * @return a new array of {@code ceil(bitsWritten() / 8)} bytes
+     * @return a new array of {@link #byteLength()} bytes
      */
     public byte[] toByteArray() {
-        var length = (int) ((bits + 7) >>> 3);
-        var out = Arrays.copyOf(data, length);
-        if (pendingCount > 0) {
-            out[length - 1] = (byte) pending;
-        }
+        var out = new byte[byteLength()];
+        copyTo(out, 0);
         return out;
+    }
+
+    /**
+     * Copies the bytes written so far, the last one zero-padded, into an array.
+     *
+     * @param destination the array, with room for {@link #byteLength()} bytes from {@code offset}
+     * @param offset the index the first byte is copied to
+     */
+    public void copyTo(byte[] destination, int offset) {
+        var full = (int) ((bits - pendingCount) >>> 3);
+        System.arraycopy(data, 0, destination, offset, full);
+        if (pendingCount > 0) {
+            destination[offset + full] = (byte) pending;
+        }
+    }
+
+    /**
+     * Writes the bytes written so far, the last one zero-padded, to a sink at its position.
+     *
+     * @param sink the destination
+     * @throws com.github.auties00.smalt.MediaException.Io if writing the sink fails
+     */
+    public void writeTo(MediaSink sink) {
+        var full = (int) ((bits - pendingCount) >>> 3);
+        if (full > 0) {
+            sink.write(ByteBuffer.wrap(data, 0, full));
+        }
+        if (pendingCount > 0) {
+            sink.write(ByteBuffer.wrap(new byte[]{(byte) pending}));
+        }
     }
 }

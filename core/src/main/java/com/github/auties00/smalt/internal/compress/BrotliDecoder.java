@@ -4,6 +4,8 @@ package com.github.auties00.smalt.internal.compress;
 
 import com.github.auties00.smalt.MediaException;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -126,9 +128,9 @@ public final class BrotliDecoder {
     private static final int[] CONTEXT_LOOKUP = contextTable();
 
     /**
-     * The input.
+     * The input, read in place.
      */
-    private final byte[] data;
+    private final MemorySegment data;
 
     /**
      * The end of the input.
@@ -176,23 +178,20 @@ public final class BrotliDecoder {
     private int distanceIndex = 3;
 
     /**
-     * Creates a decoder.
+     * Constructs a decoder.
      *
-     * @param data the input
-     * @param offset the start of the stream
-     * @param length the length of the stream
+     * @param data the stream, read in place, smaller than 2 GiB
      * @param maxOutput the largest output accepted
      */
-    private BrotliDecoder(byte[] data, int offset, int length, long maxOutput) {
+    private BrotliDecoder(MemorySegment data, long maxOutput) {
         this.data = data;
-        this.position = offset;
-        this.end = offset + length;
+        this.end = (int) data.byteSize();
         this.maxOutput = maxOutput;
-        this.output = new byte[(int) Math.min(Math.max(1024, (long) length * 4), Math.min(maxOutput, 1 << 24))];
+        this.output = new byte[(int) Math.min(Math.max(1024, (long) end * 4), Math.min(maxOutput, 1 << 24))];
     }
 
     /**
-     * Decompresses a Brotli stream.
+     * Decompresses a Brotli stream held in a range of an array.
      *
      * @param data the input
      * @param offset the start of the stream
@@ -204,7 +203,24 @@ public final class BrotliDecoder {
      */
     public static byte[] decompress(byte[] data, int offset, int length, long maxOutput) {
         Objects.checkFromIndexSize(offset, length, data.length);
-        var decoder = new BrotliDecoder(data, offset, length, Math.min(maxOutput, Integer.MAX_VALUE - 64));
+        return decompress(MemorySegment.ofArray(data).asSlice(offset, length), maxOutput);
+    }
+
+    /**
+     * Decompresses a Brotli stream, reading it in place.
+     *
+     * @param stream the input, on the heap or native; it must not change while it is decoded
+     * @param maxOutput the largest output accepted, in bytes
+     * @return the decompressed bytes
+     * @throws MediaException.Malformed if the stream is invalid or truncated
+     * @throws MediaException.LimitExceeded if the stream is 2 GiB or larger, or the output exceeds {@code maxOutput}
+     */
+    public static byte[] decompress(MemorySegment stream, long maxOutput) {
+        if (stream.byteSize() > Integer.MAX_VALUE) {
+            throw new MediaException.LimitExceeded("Brotli stream of " + stream.byteSize()
+                    + " bytes is 2 GiB or larger");
+        }
+        var decoder = new BrotliDecoder(stream, Math.min(maxOutput, Integer.MAX_VALUE - 64));
         decoder.decode();
         return Arrays.copyOf(decoder.output, decoder.size);
     }
@@ -898,7 +914,7 @@ public final class BrotliDecoder {
             if (count != 0 || position + left > end) {
                 throw malformed("truncated uncompressed meta-block");
             }
-            System.arraycopy(data, position, output, size, left);
+            MemorySegment.copy(data, ValueLayout.JAVA_BYTE, position, output, size, left);
             position += left;
             size += left;
         }
@@ -924,7 +940,7 @@ public final class BrotliDecoder {
     }
 
     /**
-     * Returns the number of input bits consumed, counted from the array start.
+     * Returns the number of input bits consumed, counted from the start of the stream.
      *
      * @return the bit position
      */
@@ -938,7 +954,7 @@ public final class BrotliDecoder {
      */
     private void fill() {
         while (count <= 56) {
-            var value = position < end ? data[position] & 0xFF : 0;
+            var value = position < end ? data.get(ValueLayout.JAVA_BYTE, position) & 0xFF : 0;
             buffer |= (long) value << count;
             position++;
             count += 8;

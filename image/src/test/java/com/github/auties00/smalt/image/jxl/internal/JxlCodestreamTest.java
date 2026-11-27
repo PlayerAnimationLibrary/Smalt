@@ -36,12 +36,11 @@ class JxlCodestreamTest {
         var header = codestream.header();
         var container = codestream.container();
         var offset = codestream.firstFrame();
-        var reader = new JxlBitReader(container.codestream(), container.codestreamOffset() + (int) offset,
-                container.codestreamLength() - (int) offset);
+        var reader = new JxlBitReader(container.codestream(), (int) offset,
+                (int) (container.codestream().byteSize() - offset));
         var frame = FrameHeader.read(reader, header, false);
         var toc = Toc.read(reader, frame, offset);
-        var sections = new Sections(container.codestream(), container.codestreamOffset(),
-                container.codestreamLength(), toc, frame);
+        var sections = new Sections(container.codestream(), toc, frame);
         var decoded = FrameDecoder.decode(sections, header, frame, null, 0, 0, MediaLimits.DEFAULT, false, passes);
         assertEquals(passes, decoded.passes());
         var rendered = FrameRenderer.render(decoded, header, new FrameRenderer.Context(new FrameImage[4], 1, 0,

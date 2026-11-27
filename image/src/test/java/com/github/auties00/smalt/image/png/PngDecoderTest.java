@@ -308,7 +308,7 @@ class PngDecoderTest {
             var image = new ReferenceImage(61, 23, colorType, depth, interlaced, true, colorType * 100L + depth);
             var png = image.png(9);
             for (var kernel : List.of(new ScalarPngFilterKernel(), new VectorPngFilterKernel())) {
-                var reader = new PngReader(MediaSource.of(png), MediaLimits.DEFAULT, false);
+                var reader = new PngReader(MediaSource.of(png), MediaLimits.DEFAULT, false, false);
                 reader.readPrelude();
                 var header = reader.header();
                 var pixels = new byte[61 * 23 * 4];

@@ -105,11 +105,43 @@ public final class ModularImage {
      */
     public static ModularImage read(JxlBitReader br, List<ModularChannel> original, MaTree globalTree, int bitDepth,
                                     MediaLimits limits, boolean allocate) {
+        return read(br, original, globalTree, bitDepth, limits, allocate, false);
+    }
+
+    /**
+     * Reads the header of a modular image and prepares its channels, optionally holding the image to the coding the
+     * lossless encoder writes, whose decoding work the samples of the channels bound.
+     *
+     * <p>A bounded image uses the global tree, and has at most one transform more than it has channels, none of them a
+     * squeeze; each of its palettes replaces image channels, has no delta entries and has no more colors than those
+     * channels have pixels, so that it adds no more samples than the channels it replaces hold.
+     *
+     * @param br the bitstream
+     * @param original the channels before the transforms; their geometry is used, their samples
+     * (when present) are ignored
+     * @param globalTree the global tree, or {@code null} when the frame has none
+     * @param bitDepth the bit depth of the samples
+     * @param limits the resource bounds
+     * @param allocate whether to allocate the samples of the transformed channels now
+     * @param bounded whether the image is held to the coding of the lossless encoder
+     * @return the image, ready to decode
+     * @throws MediaException.Malformed if the header or a transform is invalid
+     * @throws MediaException.Unsupported if {@code bounded} is set and the image is coded otherwise
+     * @throws MediaException.LimitExceeded if the channels exceed the limits
+     */
+    public static ModularImage read(JxlBitReader br, List<ModularChannel> original, MaTree globalTree, int bitDepth,
+                                    MediaLimits limits, boolean allocate, boolean bounded) {
         var useGlobal = br.readBool();
+        if (bounded && !useGlobal) {
+            throw ModularTransform.unbounded("a tree of its own");
+        }
         var wp = WpHeader.read(br);
         var count = br.readU32(0, 0, 1, 0, 2, 4, 18, 8);
         if (count > MAX_TRANSFORMS) {
             throw new MediaException.Malformed("too many modular transforms: " + count);
+        }
+        if (bounded && count > original.size() + 1) {
+            throw ModularTransform.unbounded(count + " transforms of " + original.size() + " channels");
         }
         var transforms = new ArrayList<ModularTransform>(count);
         for (var i = 0; i < count; i++) {
@@ -121,7 +153,7 @@ public final class ModularImage {
         }
         var nbMeta = 0;
         for (var transform : transforms) {
-            nbMeta = transform.applyForward(channels, nbMeta);
+            nbMeta = transform.applyForward(channels, nbMeta, bounded);
             if (channels.size() > MAX_CHANNELS) {
                 throw new MediaException.Malformed("too many modular channels");
             }
@@ -185,6 +217,20 @@ public final class ModularImage {
      * @throws MediaException.Malformed if the stream is invalid
      */
     public void decode(JxlBitReader br, int streamIndex, int end) {
+        decode(br, streamIndex, end, new MaTree.Pruned());
+    }
+
+    /**
+     * Decodes the first channels from one entropy stream, pruning the tree for each of them in a holder the caller
+     * shares between its streams.
+     *
+     * @param br the bitstream
+     * @param streamIndex the stream index, a property of the tree
+     * @param end the number of leading channels to decode
+     * @param pruned the holder the tree is pruned in, for one channel after another
+     * @throws MediaException.Malformed if the stream is invalid
+     */
+    public void decode(JxlBitReader br, int streamIndex, int end, MaTree.Pruned pruned) {
         var distMultiplier = 0;
         for (var i = 0; i < end; i++) {
             distMultiplier = Math.max(distMultiplier, channels.get(i).width);
@@ -205,7 +251,7 @@ public final class ModularImage {
                     prevBuffer[prevCount++] = other.data;
                 }
             }
-            var pruned = tree.prune(i, streamIndex, prevCount);
+            tree.prune(i, streamIndex, prevCount, pruned);
             var prev = new int[Math.min(prevCount, pruned.maxPrev())][];
             System.arraycopy(prevBuffer, 0, prev, 0, prev.length);
             ChannelDecoder.decode(br, decoder, pruned, wp, channel.data, channel.width, channel.height, prev,

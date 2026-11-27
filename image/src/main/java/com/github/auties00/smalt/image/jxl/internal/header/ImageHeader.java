@@ -29,12 +29,13 @@ import java.util.List;
  * @param upsampling2 the 15 weights of the 2x upsampling kernel
  * @param upsampling4 the 55 weights of the 4x upsampling kernel
  * @param upsampling8 the 210 weights of the 8x upsampling kernel
+ * @param extended whether the {@code ImageMetadata} bundle holds extensions, which are skipped
  */
 public record ImageHeader(int width, int height, int orientation, int intrinsicWidth, int intrinsicHeight,
                           int previewWidth, int previewHeight, Animation animation, BitDepth bitDepth,
                           boolean modular16Bit, List<ExtraChannelInfo> extraChannels, boolean xybEncoded,
                           ColorEncoding colorEncoding, ToneMapping toneMapping, OpsinInverse opsinInverse,
-                          float[] upsampling2, float[] upsampling4, float[] upsampling8) {
+                          float[] upsampling2, float[] upsampling4, float[] upsampling8, boolean extended) {
     /**
      * The codestream signature, {@code FF 0A} read as a little-endian 16-bit value.
      */
@@ -136,6 +137,7 @@ public record ImageHeader(int width, int height, int orientation, int intrinsicW
         var xyb = true;
         var color = ColorEncoding.SRGB;
         var tone = ToneMapping.DEFAULT;
+        var extended = false;
         if (!allDefault) {
             bitDepth = BitDepth.read(br);
             modular16 = br.readBool();
@@ -153,7 +155,7 @@ public record ImageHeader(int width, int height, int orientation, int intrinsicW
             if (extraFields) {
                 tone = readToneMapping(br);
             }
-            Extensions.skip(br);
+            extended = Extensions.skip(br);
         }
         var defaultMatrix = br.readBool();
         var opsin = OpsinInverse.DEFAULT;
@@ -185,7 +187,7 @@ public record ImageHeader(int width, int height, int orientation, int intrinsicW
             throw new MediaException.Malformed("invalid tone mapping linear threshold");
         }
         return new ImageHeader(width, height, orientation, intrinsicWidth, intrinsicHeight, previewWidth, previewHeight,
-                animation, bitDepth, modular16, extra, xyb, color, tone, opsin, up2, up4, up8);
+                animation, bitDepth, modular16, extra, xyb, color, tone, opsin, up2, up4, up8, extended);
     }
 
     /**

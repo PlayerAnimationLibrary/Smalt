@@ -101,9 +101,9 @@ final class Predictors {
      *
      * <p>Such a decoder computes the property {@code W + N - NW} without 32-bit wrap-around and saturates it to
      * the table's range, where the general path wraps it to 32 bits; the two differ only when the sum overflows
-     * (samples whose range spans 2^31, as 32-bit floating-point samples do). Both the encoder and the decoder
-     * compute the property the way libjxl's decoder does, through {@link #lookupGradient(int, int, int)}, when
-     * this returns {@code true}.
+     * (samples whose range spans 2^31, as 32-bit floating-point samples do). The encoder computes the property the
+     * way libjxl's decoder does, through {@link #lookupGradient(int, int, int)}, when this returns {@code true};
+     * the decoder decides the same while it prunes the tree for a channel.
      *
      * @param property the property of each node, negative for a leaf
      * @param value the split value of each node, or the offset of a leaf
@@ -127,12 +127,12 @@ final class Predictors {
                 node = v > value[node] ? left[node] : right[node];
             }
             if (property[node] < 0) {
-                if (right[node] != GRADIENT || value[node] != 0 || multiplier[node] != 1) {
+                if (!isLookupLeaf(right[node], value[node], multiplier[node])) {
                     return false;
                 }
                 continue;
             }
-            if (property[node] != 9 || value[node] < -LOOKUP_RANGE - 1 || value[node] > LOOKUP_RANGE - 2) {
+            if (!isLookupSplit(property[node], value[node])) {
                 return false;
             }
             splits = true;
@@ -140,6 +140,31 @@ final class Predictors {
             pending.push(right[node]);
         }
         return splits;
+    }
+
+    /**
+     * Returns whether a split is one a gradient lookup table holds: on the gradient property (9), with a value from
+     * {@code -LOOKUP_RANGE - 1} to {@code LOOKUP_RANGE - 2}.
+     *
+     * @param property the property of the split
+     * @param value the value of the split
+     * @return whether the split fits a gradient lookup table
+     */
+    static boolean isLookupSplit(int property, int value) {
+        return property == 9 && value >= -LOOKUP_RANGE - 1 && value <= LOOKUP_RANGE - 2;
+    }
+
+    /**
+     * Returns whether a leaf is one a gradient lookup table holds: a gradient predictor without offset and with
+     * multiplier 1.
+     *
+     * @param predictor the predictor of the leaf
+     * @param offset the offset of the leaf
+     * @param multiplier the multiplier of the leaf
+     * @return whether the leaf fits a gradient lookup table
+     */
+    static boolean isLookupLeaf(int predictor, int offset, int multiplier) {
+        return predictor == GRADIENT && offset == 0 && multiplier == 1;
     }
 
     /**

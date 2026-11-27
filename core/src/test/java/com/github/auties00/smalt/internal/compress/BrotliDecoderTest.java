@@ -8,6 +8,9 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -49,6 +52,23 @@ class BrotliDecoderTest {
         var compressed = resource(name);
         var original = resource(name.substring(0, name.indexOf(".q")));
         assertArrayEquals(original, BrotliDecoder.decompress(compressed, 0, compressed.length, 1 << 20));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("streams")
+    @DisplayName("reads a stream in place from native memory and from the middle of an array")
+    void inPlace(String name) {
+        var compressed = resource(name);
+        var original = resource(name.substring(0, name.indexOf(".q")));
+        try (var arena = Arena.ofConfined()) {
+            var segment = arena.allocate(compressed.length + 7).asSlice(7);
+            MemorySegment.copy(compressed, 0, segment, ValueLayout.JAVA_BYTE, 0, compressed.length);
+            assertArrayEquals(original, BrotliDecoder.decompress(segment, 1 << 20));
+        }
+        var padded = new byte[compressed.length + 10];
+        Arrays.fill(padded, (byte) 0x5A);
+        System.arraycopy(compressed, 0, padded, 3, compressed.length);
+        assertArrayEquals(original, BrotliDecoder.decompress(padded, 3, compressed.length, 1 << 20));
     }
 
     @Test

@@ -29,8 +29,12 @@ import com.github.auties00.smalt.image.jxl.internal.header.ExtraChannelInfo;
 import com.github.auties00.smalt.image.jxl.internal.header.ImageHeader;
 import com.github.auties00.smalt.image.jxl.internal.render.FrameImage;
 import com.github.auties00.smalt.image.ops.ImageOps;
+import com.github.auties00.smalt.image.ops.Region;
 import com.github.auties00.smalt.internal.task.ParallelBands;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Optional;
 
@@ -44,6 +48,12 @@ import java.util.Optional;
  * gray for a grayscale image), is converted to that profile when Smalt can apply it, else to sRGB.
  */
 public final class JxlOutput {
+    /**
+     * The unaligned little-endian {@code int} layout that stores a pixel's red, green, blue and alpha bytes in that
+     * order.
+     */
+    private static final ValueLayout.OfInt RGBA8 = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+
     /**
      * Prevents instantiation.
      */
@@ -59,6 +69,149 @@ public final class JxlOutput {
      * @param profile the parsed profile, when Smalt can parse it
      */
     public record Output(Picture picture, Optional<byte[]> icc, Optional<ColorProfile> profile) {
+    }
+
+    /**
+     * Holds a canvas converted to the output color space, with the color space of its pixels.
+     *
+     * @param pixels the converted pixels, in the form the conversion left them
+     * @param icc the ICC profile describing the pixels
+     * @param profile the parsed profile, when Smalt can parse it
+     */
+    public record Conversion(Pixels pixels, Optional<byte[]> icc, Optional<ColorProfile> profile) {
+    }
+
+    /**
+     * Holds the pixels of a converted canvas, in the form the conversion left them, until they are packed into a
+     * picture or written to caller memory.
+     */
+    public sealed interface Pixels permits Planes, Deep {
+        /**
+         * {@return the width in pixels}
+         */
+        int width();
+
+        /**
+         * {@return the height in pixels}
+         */
+        int height();
+
+        /**
+         * {@return whether the pixels carry an alpha channel}
+         */
+        boolean hasAlpha();
+
+        /**
+         * Returns the pixels as a picture, packing them into a new one unless they are held as a picture already.
+         *
+         * @param deep whether to keep 16 bits per sample of pixels that hold more than 8
+         * @return the picture
+         */
+        Picture toPicture(boolean deep);
+
+        /**
+         * Packs a rectangle of the pixels into caller memory as 8-bit straight RGBA, rows one after another without
+         * padding, as {@link #toPicture(boolean) toPicture(false)} packs them.
+         *
+         * @param window the rectangle, inside the pixels
+         * @param target the memory, writable, accessible from every thread and at least four bytes per pixel of
+         * the rectangle long
+         */
+        void writeRgba8(Region window, MemorySegment target);
+    }
+
+    /**
+     * Holds color planes and an alpha plane, quantized as they are packed.
+     *
+     * @param rgb the red, green and blue planes
+     * @param alpha the straight alpha plane, or {@code null} for an opaque canvas
+     * @param width the width in pixels
+     * @param height the height in pixels
+     */
+    record Planes(float[][] rgb, float[] alpha, int width, int height) implements Pixels {
+        @Override
+        public boolean hasAlpha() {
+            return alpha != null;
+        }
+
+        @Override
+        public Picture toPicture(boolean deep) {
+            return deep ? toRgba16(rgb, alpha, width, height) : toRgba8(rgb, alpha, width, height);
+        }
+
+        /**
+         * {@inheritDoc}
+         *
+         * @implNote This implementation writes the samples through the segment; {@link #toPicture(boolean)} packs
+         * through {@link #toRgba8}'s array stores instead, because the decoder runs measurably slower when it packs
+         * its pictures through a heap segment.
+         */
+        @Override
+        public void writeRgba8(Region window, MemorySegment target) {
+            var rows = window.height();
+            var columns = window.width();
+            var bands = ParallelBands.bands(rows, (long) rows * columns * 4);
+            ParallelBands.run(bands, band -> {
+                var end = ParallelBands.start(band + 1, bands, rows);
+                for (var row = ParallelBands.start(band, bands, rows); row < end; row++) {
+                    var from = (window.y() + row) * width + window.x();
+                    var at = (long) row * columns * 4;
+                    for (var i = from; i < from + columns; i++, at += 4) {
+                        target.set(RGBA8, at, toUnsigned8(rgb[0][i]) | toUnsigned8(rgb[1][i]) << 8
+                                | toUnsigned8(rgb[2][i]) << 16 | (alpha == null ? 255 : toUnsigned8(alpha[i])) << 24);
+                    }
+                }
+            });
+        }
+    }
+
+    /**
+     * Holds a 16-bit picture, whose samples are written to caller memory narrowed to 8 bits as
+     * {@link ImageOps#toEightBit(Rgba16Picture)} narrows them.
+     *
+     * @param picture the 16-bit picture, converted to the embedded profile
+     */
+    record Deep(Rgba16Picture picture) implements Pixels {
+        @Override
+        public int width() {
+            return picture.width();
+        }
+
+        @Override
+        public int height() {
+            return picture.height();
+        }
+
+        @Override
+        public boolean hasAlpha() {
+            return picture.hasAlpha();
+        }
+
+        @Override
+        public Picture toPicture(boolean deep) {
+            return deep ? picture : ImageOps.toEightBit(picture);
+        }
+
+        @Override
+        public void writeRgba8(Region window, MemorySegment target) {
+            var source = picture.pixels();
+            var stride = picture.stride();
+            var samples = window.width() * 4;
+            var rows = window.height();
+            var bands = ParallelBands.bands(rows, (long) rows * samples);
+            ParallelBands.run(bands, band -> {
+                var end = ParallelBands.start(band + 1, bands, rows);
+                for (var row = ParallelBands.start(band, bands, rows); row < end; row++) {
+                    var from = (window.y() + row) * stride + window.x() * 4;
+                    var at = (long) row * samples;
+                    for (var i = 0; i < samples; i++) {
+                        // the narrowing of ImageOps.toEightBit(Rgba16Picture)
+                        target.set(ValueLayout.JAVA_BYTE, at + i,
+                                (byte) (((source[from + i] & 0xFFFF) * 255 + 32767) / 65535));
+                    }
+                }
+            });
+        }
     }
 
     /**
@@ -85,13 +238,26 @@ public final class JxlOutput {
      * @return the picture and its color space
      */
     public static Output toPicture(FrameImage canvas, ImageHeader header, byte[] icc, boolean highBitDepth) {
+        var deep = highBitDepth && (header.bitDepth().bitsPerSample() > 8 || header.bitDepth().floatSample());
+        var conversion = convert(canvas, header, icc);
+        return new Output(conversion.pixels().toPicture(deep), conversion.icc(), conversion.profile());
+    }
+
+    /**
+     * Converts a canvas to the pixels {@link #toPicture} packs, in the color space it describes.
+     *
+     * @param canvas the canvas, in the output color space
+     * @param header the image header
+     * @param icc the embedded ICC profile, or {@code null}
+     * @return the pixels, in the form the conversion left them, and their color space
+     */
+    public static Conversion convert(FrameImage canvas, ImageHeader header, byte[] icc) {
         var width = canvas.width;
         var height = canvas.height;
         var length = width * height;
         var alphaIndex = header.alphaChannel();
         float[] alpha = alphaIndex >= 0 && alphaIndex < canvas.extraChannels() ? canvas.extra(alphaIndex) : null;
         var premultiplied = alphaIndex >= 0 && header.extraChannels().get(alphaIndex).alphaAssociated();
-        var deep = highBitDepth && (header.bitDepth().bitsPerSample() > 8 || header.bitDepth().floatSample());
         float[][] rgb;
         byte[] outIcc;
         var cmyk = isCmyk(header, icc, canvas);
@@ -120,12 +286,12 @@ public final class JxlOutput {
             rgb = straight;
         }
         var xybIcc = header.xybEncoded() && header.colorEncoding().wantIcc() && icc != null;
-        Picture picture;
+        Pixels pixels;
         if (xybIcc) {
             var linear = toRgba16(rgb, alpha, width, height);
             var converted = convertLinear(linear, header, icc);
             if (converted != null) {
-                picture = deep ? converted : ImageOps.toEightBit(converted);
+                pixels = new Deep(converted);
                 outIcc = icc;
             } else {
                 var encoded = new float[3][length];
@@ -135,13 +301,14 @@ public final class JxlOutput {
                         encoded[c][i] = ColorConverter.fromLinear(rgb[c][i], srgb, 255.0f);
                     }
                 }
-                picture = deep ? toRgba16(encoded, alpha, width, height) : toRgba8(encoded, alpha, width, height);
+                pixels = new Planes(encoded, alpha, width, height);
                 outIcc = ColorProfile.srgb().toByteArray();
             }
         } else {
-            picture = deep ? toRgba16(rgb, alpha, width, height) : toRgba8(rgb, alpha, width, height);
+            pixels = new Planes(rgb, alpha, width, height);
         }
-        return new Output(picture, Optional.ofNullable(outIcc), profileOf(header, outIcc, cmyk || (xybIcc && outIcc != icc)));
+        return new Conversion(pixels, Optional.ofNullable(outIcc),
+                profileOf(header, outIcc, cmyk || (xybIcc && outIcc != icc)));
     }
 
     /**

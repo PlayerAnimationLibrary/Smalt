@@ -29,7 +29,7 @@ class SpotColorsTest {
         return new ImageHeader(h.width(), h.height(), h.orientation(), h.intrinsicWidth(), h.intrinsicHeight(),
                 h.previewWidth(), h.previewHeight(), h.animation(), h.bitDepth(), h.modular16Bit(), channels,
                 h.xybEncoded(), h.colorEncoding(), h.toneMapping(), h.opsinInverse(), h.upsampling2(),
-                h.upsampling4(), h.upsampling8());
+                h.upsampling4(), h.upsampling8(), h.extended());
     }
 
     static ExtraChannelInfo spot(float r, float g, float b, float solidity) {

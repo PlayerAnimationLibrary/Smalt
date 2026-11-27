@@ -23,9 +23,10 @@ public final class Extensions {
      * Skips an extensions bundle.
      *
      * @param br the bitstream
+     * @return whether the bundle holds an extension
      * @throws MediaException.Malformed if the payload lengths exceed the bitstream
      */
-    public static void skip(JxlBitReader br) {
+    public static boolean skip(JxlBitReader br) {
         var mask = br.readU64();
         var total = 0L;
         for (var i = 0; i < 64; i++) {
@@ -38,5 +39,6 @@ public final class Extensions {
             }
         }
         br.skipBits(total);
+        return mask != 0;
     }
 }

@@ -1,6 +1,9 @@
 package com.github.auties00.smalt.io;
 
 import com.github.auties00.smalt.MediaException;
+import com.github.auties00.smalt.MediaLimits;
+import com.github.auties00.smalt.internal.io.SharedSegments;
+import com.github.auties00.smalt.internal.io.SourceBytes;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -90,6 +93,30 @@ public interface MediaSource extends AutoCloseable {
     }
 
     /**
+     * Returns every byte of this source as one segment, for a parser that needs the whole input in memory.
+     *
+     * <p>The sources that {@link #of(byte[])}, {@link #of(byte[], int, int)}, {@link #of(ByteBuffer)} and
+     * {@link #of(MemorySegment)} return hold their bytes in memory: they return that memory without copying it and
+     * without checking the byte limit, so its bytes must stay unchanged, and the memory alive, while the segment is
+     * in use. Any other source reads its bytes into memory, checking their size against the byte limit.
+     * Implementations that hold their bytes in memory should override this method to return them.
+     *
+     * @implSpec The default implementation reads the whole source into a new array.
+     *
+     * @param limits the bound on the size of a source read into memory
+     * @param once whether this is the last read of the source; a source that reads its input once then keeps none
+     * of the bytes and cannot be read again
+     * @return the bytes, read-only
+     * @throws MediaException.Malformed if the source ends before its declared size
+     * @throws MediaException.LimitExceeded if a source read into memory is larger than
+     * {@link MediaLimits#maxBytes()} or too large for an array
+     * @throws MediaException.Io if reading fails
+     */
+    default MemorySegment readAll(MediaLimits limits, boolean once) {
+        return SourceBytes.read(this, limits, once).asReadOnly();
+    }
+
+    /**
      * Releases the resources held by this source.
      *
      * <p>A source created over a caller-owned array or channel releases nothing; a source that
@@ -171,7 +198,7 @@ public interface MediaSource extends AutoCloseable {
      * @throws IllegalStateException if the arena of {@code segment} is already closed
      */
     static MediaSource of(MemorySegment segment) {
-        SegmentMediaSource.requireShareable(segment);
+        SharedSegments.requireShareable(segment);
         if (segment.heapBase().orElse(null) instanceof byte[] array) {
             return new ByteArrayMediaSource(array, (int) segment.address(), (int) segment.byteSize());
         }

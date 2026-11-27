@@ -16,7 +16,7 @@ import java.util.Optional;
  */
 public final class ImageDecoderOptions {
     private static final ImageDecoderOptions DEFAULTS = new ImageDecoderOptions(MediaLimits.DEFAULT, 0, 0, false, false,
-            false, DataReferenceResolver.none(), null);
+            false, DataReferenceResolver.none(), null, false, false);
 
     private final MediaLimits limits;
     private final int minWidth;
@@ -26,10 +26,12 @@ public final class ImageDecoderOptions {
     private final boolean keepChannels;
     private final DataReferenceResolver dataReferences;
     private final Region region;
+    private final boolean exact;
+    private final boolean boundedWork;
 
     private ImageDecoderOptions(MediaLimits limits, int minWidth, int minHeight, boolean highBitDepth,
                                 boolean convertToSrgb, boolean keepChannels, DataReferenceResolver dataReferences,
-                                Region region) {
+                                Region region, boolean exact, boolean boundedWork) {
         this.limits = limits;
         this.minWidth = minWidth;
         this.minHeight = minHeight;
@@ -38,6 +40,8 @@ public final class ImageDecoderOptions {
         this.keepChannels = keepChannels;
         this.dataReferences = dataReferences;
         this.region = region;
+        this.exact = exact;
+        this.boundedWork = boundedWork;
     }
 
     /**
@@ -228,6 +232,56 @@ public final class ImageDecoderOptions {
         return Optional.ofNullable(region);
     }
 
+    /**
+     * {@return whether decoders refuse a file that holds more than the image they decode; {@code false} by default}
+     *
+     * <p>When {@code true}, the PNG decoder's {@code decode} and {@code decodeInto} refuse a datastream with samples
+     * deeper than the picture they return; a chunk other than {@code IHDR}, {@code PLTE}, {@code tRNS}, {@code IDAT}
+     * and {@code IEND}; a {@code PLTE} chunk that is not the palette of an indexed-color image, or that holds an
+     * entry the bit depth cannot index, a color twice or a color no pixel has; a {@code tRNS} chunk the image does not
+     * apply; an empty {@code IDAT} chunk; image data that goes on after the end of its zlib stream; or anything but an
+     * empty {@code IEND} chunk after its image data. The JPEG XL decoder's {@code decode} and {@code decodeInto}
+     * refuse a file, and its {@code decodeGainMap} a gain map codestream, that is not a bare codestream; whose image
+     * header has an ICC profile, a preview frame, an animation, an intrinsic size, upsampling weights other than the
+     * default ones, extensions, extra channels other than one unnamed alpha channel, floating-point samples or
+     * samples deeper than the picture the decode returns; or that holds more than one frame, a frame that is cropped,
+     * named or extended, a frame section with more than the padding of its last byte after the data the decode reads,
+     * or anything after the frame, and decode the whole image whatever the reduced-size hint. Both decoders raise
+     * {@link com.github.auties00.smalt.MediaException.Unsupported}; other methods and decoders ignore the option.
+     *
+     * @apiNote Use it to accept only files that carry nothing a decode does not use, such as files forwarded as
+     * received. The data a decode uses may still be stored less compactly than an encoder could store it.
+     */
+    public boolean exact() {
+        return exact;
+    }
+
+    /**
+     * {@return whether decoders refuse an image coded in a way that lets the work of decoding it grow beyond what the
+     * size of the image accounts for; {@code false} by default}
+     *
+     * <p>When {@code true}, the JPEG XL decoder's {@code decode} and {@code decodeInto} accept, and its
+     * {@code decodeGainMap} accepts for the gain map codestream, only the coding that {@code JxlEncoder} uses for
+     * lossless images, whose decoding work the samples of the image bound. They refuse an image with an ICC profile,
+     * a preview frame, XYB color or a subsampled extra channel; an LF frame, and a frame that uses one or is coded
+     * with VarDCT, YCbCr, upsampling, a restoration filter, noise, splines, patches, more than one pass, groups of
+     * another size than 256 pixels or a permuted table of contents; and a modular stream with a tree of its own, a
+     * squeeze transform, a palette of meta channels, with delta entries or with more colors than its channels have
+     * pixels, more than one transform per channel and one more, or a prefix code of more than 256 symbols. They also
+     * refuse a tree that is deeper than 64 decisions, that reads the previous channels, or whose nodes, counted once
+     * for every stream that can read it (one per group and one more) and for every channel such a stream can hold
+     * (twice the channels of the frame and one more), exceed 16 per sample of the frame. They decode the whole image
+     * whatever the reduced-size hint, and raise {@link com.github.auties00.smalt.MediaException.Unsupported}; other
+     * methods and decoders ignore the option.
+     *
+     * @apiNote Use it with the limits on images from a peer that is not trusted and that encodes with Smalt: in
+     * another coding, a file of a few hundred bytes can ask a decoder for more memory and time than the limits on the
+     * size of the image suggest.
+     */
+    public boolean boundedWork() {
+        return boundedWork;
+    }
+
     @Override
     public boolean equals(Object other) {
         return other instanceof ImageDecoderOptions that
@@ -238,13 +292,15 @@ public final class ImageDecoderOptions {
                 && convertToSrgb == that.convertToSrgb
                 && keepChannels == that.keepChannels
                 && dataReferences.equals(that.dataReferences)
-                && Objects.equals(region, that.region);
+                && Objects.equals(region, that.region)
+                && exact == that.exact
+                && boundedWork == that.boundedWork;
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(limits, minWidth, minHeight, highBitDepth, convertToSrgb, keepChannels, dataReferences,
-                region);
+                region, exact, boundedWork);
     }
 
     @Override
@@ -252,7 +308,8 @@ public final class ImageDecoderOptions {
         return "ImageDecoderOptions[limits=" + limits + ", minWidth=" + minWidth + ", minHeight=" + minHeight
                 + ", highBitDepth=" + highBitDepth + ", convertToSrgb=" + convertToSrgb
                 + ", keepChannels=" + keepChannels + ", dataReferences=" + dataReferences
-                + ", region=" + (region == null ? "whole" : region) + "]";
+                + ", region=" + (region == null ? "whole" : region) + ", exact=" + exact
+                + ", boundedWork=" + boundedWork + "]";
     }
 
     /**
@@ -270,6 +327,8 @@ public final class ImageDecoderOptions {
         private boolean keepChannels;
         private DataReferenceResolver dataReferences;
         private Region region;
+        private boolean exact;
+        private boolean boundedWork;
 
         private Builder(ImageDecoderOptions options) {
             this.limits = options.limits;
@@ -280,6 +339,8 @@ public final class ImageDecoderOptions {
             this.keepChannels = options.keepChannels;
             this.dataReferences = options.dataReferences;
             this.region = options.region;
+            this.exact = options.exact;
+            this.boundedWork = options.boundedWork;
         }
 
         /**
@@ -412,6 +473,30 @@ public final class ImageDecoderOptions {
         }
 
         /**
+         * Sets whether decoders refuse a file that holds more than the image they decode; see
+         * {@link ImageDecoderOptions#exact()}.
+         *
+         * @param exact the value
+         * @return this builder
+         */
+        public Builder exact(boolean exact) {
+            this.exact = exact;
+            return this;
+        }
+
+        /**
+         * Sets whether decoders refuse an image coded in a way that lets the work of decoding it grow beyond what the
+         * size of the image accounts for; see {@link ImageDecoderOptions#boundedWork()}.
+         *
+         * @param boundedWork the value
+         * @return this builder
+         */
+        public Builder boundedWork(boolean boundedWork) {
+            this.boundedWork = boundedWork;
+            return this;
+        }
+
+        /**
          * Returns options holding the settings of this builder.
          *
          * @return the options
@@ -421,7 +506,7 @@ public final class ImageDecoderOptions {
             Checks.nonNegative("minimum width", minWidth);
             Checks.nonNegative("minimum height", minHeight);
             return new ImageDecoderOptions(limits, minWidth, minHeight, highBitDepth, convertToSrgb, keepChannels,
-                    dataReferences, region);
+                    dataReferences, region, exact, boundedWork);
         }
     }
 }

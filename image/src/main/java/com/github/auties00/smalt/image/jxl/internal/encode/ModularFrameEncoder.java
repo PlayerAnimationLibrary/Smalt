@@ -4,6 +4,7 @@
 package com.github.auties00.smalt.image.jxl.internal.encode;
 
 import com.github.auties00.smalt.image.jxl.internal.modular.ForwardTransforms;
+import com.github.auties00.smalt.image.jxl.internal.modular.MaTree;
 import com.github.auties00.smalt.image.jxl.internal.modular.ModularChannel;
 import com.github.auties00.smalt.image.jxl.internal.modular.ModularEncoder;
 
@@ -40,7 +41,10 @@ final class ModularFrameEncoder {
         var lfDim = groupDim * 8;
         var numLf = ceilDiv(width, lfDim) * ceilDiv(height, lfDim);
         var prepared = prepare(channels, colorChannels, bitDepth, effort, groupDim, numLf);
-        var settings = treeSettings(effort, prepared.streams().size(), 0);
+        // the tree stops at the nodes a bounded decode accepts for the frame, the smallest of the decoder's limits
+        var maxNodes = (int) MaTree.nodeLimit((long) width * height * channels.size(), numGroups, channels.size(),
+                true);
+        var settings = treeSettings(effort, prepared.streams().size(), 0, maxNodes);
         var encoder = ModularEncoder.encode(prepared.streams(), List.of(settings),
                 EntropyEncoder.Params.forEffort(effort, true));
         var sections = new ArrayList<JxlBitWriter>();
@@ -210,9 +214,10 @@ final class ModularFrameEncoder {
      * @param effort the effort, from 1 to 10
      * @param numStreams the number of streams of the frame
      * @param firstStream the first stream index of the range
+     * @param maxNodes the most nodes a learned tree may have
      * @return the settings
      */
-    static ModularEncoder.TreeSettings treeSettings(int effort, int numStreams, int firstStream) {
+    static ModularEncoder.TreeSettings treeSettings(int effort, int numStreams, int firstStream, int maxNodes) {
         if (effort <= 2) {
             return ModularEncoder.TreeSettings.fixed(firstStream, ModularEncoder.TREE_GRADIENT_FIXED);
         }
@@ -273,7 +278,7 @@ final class ModularFrameEncoder {
             predictors = new int[]{6, 5};
         }
         return new ModularEncoder.TreeSettings(firstStream, ModularEncoder.TREE_LEARN, predictors, props, values,
-                82 + 14 * tier, 0.5f, 1.01f);
+                82 + 14 * tier, 0.5f, 1.01f, maxNodes);
     }
 
     static int ceilDiv(int a, int b) {

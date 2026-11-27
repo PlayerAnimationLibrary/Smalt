@@ -31,6 +31,35 @@ public final class MaTree {
     private static final int DEPTH_LIMIT = 2048;
 
     /**
+     * The largest depth of a tree the lossless encoder writes, which {@link TreeLearner} stops at, and of a bounded
+     * tree.
+     *
+     * @implNote This implementation leaves room above the deepest trees measured: over synthetic images of noise,
+     * bands and blocks at efforts 1 to 10, the encoder learned trees up to 25 decisions deep at 512x512, 30 at
+     * 1024x1024, 37 at 2048x2048 and 38 at 4096x1024, and up to 8 deep for 142 textures of 16x16 to 128x128 pixels.
+     */
+    static final int BOUNDED_DEPTH = 64;
+
+    /**
+     * The most nodes, per sample of a frame, that pruning the tree of a bounded frame copies: the tree is pruned for
+     * every channel of the stream of every group.
+     *
+     * @implNote This implementation allows about twice the largest tree measured: at efforts 1 to 10, the encoder's
+     * trees came to at most 7.7 nodes per sample counted this way, for a 2048x2048 image of noise at effort 9.
+     */
+    private static final int BOUNDED_PRUNING = 16;
+
+    /**
+     * The number of properties that do not read a previous channel, the only ones of a bounded tree.
+     */
+    private static final int BOUNDED_PROPERTIES = 16;
+
+    /**
+     * The largest prefix code alphabet of the trees and residuals the lossless encoder writes, and of a bounded tree.
+     */
+    private static final int BOUNDED_ALPHABET = 256;
+
+    /**
      * The property of each node, or -1 for a leaf.
      */
     final int[] property;
@@ -70,13 +99,36 @@ public final class MaTree {
      * @param multiplier the leaf multipliers
      * @param decoder the leaf entropy decoder
      */
-    private MaTree(int[] property, int[] value, int[] left, int[] right, int[] multiplier, EntropyDecoder decoder) {
+    MaTree(int[] property, int[] value, int[] left, int[] right, int[] multiplier, EntropyDecoder decoder) {
         this.property = property;
         this.value = value;
         this.left = left;
         this.right = right;
         this.multiplier = multiplier;
         this.decoder = decoder;
+    }
+
+    /**
+     * Returns the most nodes the global tree of a frame may have.
+     *
+     * <p>Every tree is held to 1024 nodes and one node for 16 samples of the frame, and to 2^22 nodes. The tree of a
+     * bounded frame is also held to the nodes that pruning it copies: each stream, the global one and that of each
+     * group, prunes the tree for each of its channels, at most the channels of the frame and a palette for each of them
+     * and one more, and those copies together hold at most 16 nodes per sample of the frame.
+     *
+     * @param samples the samples of the frame, over its color and extra channels
+     * @param groups the number of groups of the frame
+     * @param channels the number of color and extra channels of the frame
+     * @param bounded whether the frame is held to what the lossless encoder writes, which stops at this limit
+     * @return the limit, at least 1
+     */
+    public static long nodeLimit(long samples, int groups, int channels, boolean bounded) {
+        var limit = Math.min(1L << 22, 1024 + samples / 16);
+        if (bounded) {
+            var prunings = (groups + 1L) * (2L * channels + 1);
+            limit = Math.min(limit, Math.max(1, BOUNDED_PRUNING * samples / prunings));
+        }
+        return limit;
     }
 
     /**
@@ -88,7 +140,28 @@ public final class MaTree {
      * @throws MediaException.Malformed if the tree is invalid, too large or too deep
      */
     public static MaTree read(JxlBitReader br, long nodeLimit) {
-        var treeDecoder = EntropyDecoder.read(br, 6);
+        return read(br, nodeLimit, false);
+    }
+
+    /**
+     * Reads a tree and its leaf decoder, optionally holding them to what the lossless encoder writes, which bounds the
+     * work of decoding a sample.
+     *
+     * <p>A bounded tree is at most 64 decisions deep and decides on none of the properties that read a previous
+     * channel; its prefix codes and those of its leaves have at most 256 symbols.
+     *
+     * @param br the bitstream
+     * @param nodeLimit the largest number of nodes accepted
+     * @param bounded whether the tree is held to what the lossless encoder writes
+     * @return the tree
+     * @throws MediaException.Malformed if the tree is invalid, or, unless {@code bounded} is set, too large; or too
+     * deep
+     * @throws MediaException.Unsupported if {@code bounded} is set and the tree has more nodes than {@code nodeLimit}
+     * or is not bounded, or a code is not
+     */
+    public static MaTree read(JxlBitReader br, long nodeLimit, boolean bounded) {
+        var alphabetLimit = bounded ? BOUNDED_ALPHABET : 1 << 15;
+        var treeDecoder = EntropyDecoder.read(br, 6, alphabetLimit);
         var leafCluster = treeDecoder.cluster(1);
         var single = treeDecoder.singleToken(leafCluster);
         if (single > 0) {
@@ -105,6 +178,9 @@ public final class MaTree {
         var toDecode = 1;
         var leaves = 0;
         while (toDecode > 0) {
+            if (bounded && size >= nodeLimit) {
+                throw ModularTransform.unbounded("a tree of more than " + nodeLimit + " nodes");
+            }
             if (size >= nodeLimit || size >= 1 << 26) {
                 throw new MediaException.Malformed("MA tree too large");
             }
@@ -121,6 +197,9 @@ public final class MaTree {
             if (prop != 0) {
                 if (prop < 0) {
                     throw new MediaException.Malformed("invalid MA tree property " + prop);
+                }
+                if (bounded && prop > BOUNDED_PROPERTIES) {
+                    throw ModularTransform.unbounded("a tree that reads the previous channels");
                 }
                 property[size] = prop - 1;
                 value[size] = unpackSigned(treeDecoder.readUint(br, 0));
@@ -150,14 +229,14 @@ public final class MaTree {
             size++;
         }
         treeDecoder.checkFinalState();
-        var decoder = EntropyDecoder.read(br, leaves);
+        var decoder = EntropyDecoder.read(br, leaves, alphabetLimit);
         var clusters = decoder.clusterMap();
         for (var i = 0; i < size; i++) {
             if (property[i] < 0) {
                 left[i] = clusters[left[i]];
             }
         }
-        checkDepth(property, left, right, size);
+        checkDepth(property, left, right, size, bounded);
         return new MaTree(Arrays.copyOf(property, size), Arrays.copyOf(value, size), Arrays.copyOf(left, size),
                 Arrays.copyOf(right, size), Arrays.copyOf(multiplier, size), decoder);
     }
@@ -169,15 +248,20 @@ public final class MaTree {
      * @param left the left children
      * @param right the right children
      * @param size the node count
+     * @param bounded whether no leaf may lie deeper than {@link #BOUNDED_DEPTH} either
      * @throws MediaException.Malformed if the tree is too deep
+     * @throws MediaException.Unsupported if {@code bounded} is set and the tree is deeper than a bounded one
      */
-    private static void checkDepth(int[] property, int[] left, int[] right, int size) {
+    private static void checkDepth(int[] property, int[] left, int[] right, int size, boolean bounded) {
         var depth = new int[size];
         for (var i = 0; i < size; i++) {
             if (property[i] >= 0) {
                 var d = depth[i] + 1;
                 if (d > DEPTH_LIMIT) {
                     throw new MediaException.Malformed("MA tree too deep");
+                }
+                if (bounded && d > BOUNDED_DEPTH) {
+                    throw ModularTransform.unbounded("a tree deeper than " + BOUNDED_DEPTH + " decisions");
                 }
                 depth[left[i]] = d;
                 depth[right[i]] = d;
@@ -220,62 +304,59 @@ public final class MaTree {
      * @param channel the channel index
      * @param streamIndex the stream index
      * @param prevChannels the number of previous channels of the same size available
-     * @return the pruned tree, in a compact form for the sample decoder
+     * @param pruned the holder that receives the pruned tree, in a compact form for the sample decoder, in place of
+     * the tree it held
      */
-    Pruned prune(int channel, int streamIndex, int prevChannels) {
-        var order = new int[property.length];
-        var mapped = new int[property.length];
-        Arrays.fill(mapped, -1);
+    void prune(int channel, int streamIndex, int prevChannels, Pruned pruned) {
+        // A node has one parent, as read() numbers the children of every decision apart, so it is queued once, and
+        // its number in the pruned tree is the count of the nodes queued before it.
+        var order = pruned.queue(property.length);
         var count = 0;
-        var root = skip(0, channel, streamIndex, prevChannels);
-        order[count] = root;
-        mapped[root] = count++;
+        order[count++] = skip(0, channel, streamIndex, prevChannels);
         for (var i = 0; i < count; i++) {
             var node = order[i];
-            if (property[node] < 0) {
-                continue;
-            }
-            for (var child : new int[]{left[node], right[node]}) {
-                var target = skip(child, channel, streamIndex, prevChannels);
-                if (mapped[target] < 0) {
-                    order[count] = target;
-                    mapped[target] = count++;
-                }
+            if (property[node] >= 0) {
+                order[count++] = skip(left[node], channel, streamIndex, prevChannels);
+                order[count++] = skip(right[node], channel, streamIndex, prevChannels);
             }
         }
-        var p = new int[count];
-        var v = new int[count];
-        var l = new int[count];
-        var r = new int[count];
-        var m = new int[count];
-        var usedProperties = 0L;
+        pruned.reserve(count, property.length);
+        var p = pruned.property;
+        var v = pruned.value;
+        var l = pruned.left;
+        var r = pruned.right;
+        var m = pruned.multiplier;
+        var queued = 1;
         var maxPrev = 0;
         var usesWeighted = false;
+        var splits = false;
+        var lookup = true;
         for (var i = 0; i < count; i++) {
             var node = order[i];
-            p[i] = property[node];
+            var prop = property[node];
+            p[i] = prop;
             v[i] = value[node];
-            if (property[node] >= 0) {
-                l[i] = mapped[skip(left[node], channel, streamIndex, prevChannels)];
-                r[i] = mapped[skip(right[node], channel, streamIndex, prevChannels)];
-                if (property[node] < 16) {
-                    usedProperties |= 1L << property[node];
-                    if (property[node] == 15) {
-                        usesWeighted = true;
-                    }
-                } else {
-                    maxPrev = Math.max(maxPrev, (property[node] - 16) / 4 + 1);
-                }
-            } else {
+            if (prop < 0) {
                 l[i] = left[node];
                 r[i] = right[node];
                 m[i] = multiplier[node];
-                if (right[node] == Predictors.WEIGHTED) {
-                    usesWeighted = true;
-                }
+                usesWeighted |= right[node] == Predictors.WEIGHTED;
+                lookup &= Predictors.isLookupLeaf(right[node], value[node], multiplier[node]);
+                continue;
             }
+            if (prop == 15) {
+                usesWeighted = true;
+            } else if (prop >= 16) {
+                maxPrev = Math.max(maxPrev, (prop - 16) / 4 + 1);
+            }
+            splits = true;
+            lookup &= Predictors.isLookupSplit(prop, value[node]);
+            l[i] = queued++;
+            r[i] = queued++;
         }
-        return new Pruned(p, v, l, r, m, usedProperties, maxPrev, usesWeighted);
+        pruned.maxPrev = maxPrev;
+        pruned.usesWeighted = usesWeighted;
+        pruned.gradientLookup = splits && lookup;
     }
 
     /**
@@ -307,19 +388,176 @@ public final class MaTree {
     }
 
     /**
-     * Holds a tree pruned for one channel.
+     * Holds the tree pruned for one channel, then for the next: {@link #prune(int, int, int, Pruned)} writes each
+     * into the arrays the holder keeps, so the channels and streams that share a holder prune without allocating.
      *
-     * @param property the node properties, -1 for leaves
-     * @param value the split values and leaf offsets
-     * @param left the left children and leaf clusters
-     * @param right the right children and leaf predictors
-     * @param multiplier the leaf multipliers
-     * @param usedProperties the bit set of the properties below 16 that decisions use
-     * @param maxPrev the number of previous channels decisions read
-     * @param usesWeighted whether the weighted predictor or its error property is used
+     * <p>The tree held is the nodes of the arrays in reach of node 0; the nodes after them are left over from other
+     * trees. A holder serves one thread at a time.
+     *
+     * @implNote This implementation makes the arrays of the nodes as long as the pruned trees need, not as long as the
+     * whole tree: with arrays as long as the tree, a 2048x2048 image of noise under a tree of 221,000 nodes was
+     * measured to decode about a seventh slower in a heap of 2 GiB.
      */
-    record Pruned(int[] property, int[] value, int[] left, int[] right, int[] multiplier, long usedProperties,
-                  int maxPrev, boolean usesWeighted) {
+    public static final class Pruned {
+        /**
+         * The node of the whole tree each pruned node is copied from, in the order {@link #prune} reaches them; as
+         * long as the largest tree pruned.
+         */
+        private int[] order = new int[0];
+
+        /**
+         * The node properties, -1 for leaves.
+         */
+        private int[] property = new int[0];
+
+        /**
+         * The split values and leaf offsets.
+         */
+        private int[] value = new int[0];
+
+        /**
+         * The left children and leaf clusters.
+         */
+        private int[] left = new int[0];
+
+        /**
+         * The right children and leaf predictors.
+         */
+        private int[] right = new int[0];
+
+        /**
+         * The leaf multipliers.
+         */
+        private int[] multiplier = new int[0];
+
+        /**
+         * The number of previous channels decisions read.
+         */
+        private int maxPrev;
+
+        /**
+         * Whether the weighted predictor or its error property is used.
+         */
+        private boolean usesWeighted;
+
+        /**
+         * Whether the tree is one libjxl's decoder reads through its gradient lookup table.
+         */
+        private boolean gradientLookup;
+
+        /**
+         * Constructs a holder of no tree yet.
+         */
+        public Pruned() {
+        }
+
+        /**
+         * Returns the array {@link #prune} lists the nodes it reaches in.
+         *
+         * @param nodes the number of nodes of the tree to prune, all of which may be reached
+         * @return the array, at least {@code nodes} long
+         */
+        private int[] queue(int nodes) {
+            if (order.length < nodes) {
+                order = new int[nodes];
+            }
+            return order;
+        }
+
+        /**
+         * Makes room for a pruned tree: arrays too short for it are replaced by ones at least half as long again, so
+         * that trees that each need a little more than the last do not each replace them, though no longer than the
+         * tree that is pruned.
+         *
+         * @param nodes the number of nodes of the pruned tree
+         * @param most the number of nodes of the tree that is pruned, which a pruned tree does not exceed
+         */
+        private void reserve(int nodes, int most) {
+            if (property.length < nodes) {
+                var capacity = Math.min(most, Math.max(nodes, property.length + (property.length >> 1)));
+                property = new int[capacity];
+                value = new int[capacity];
+                left = new int[capacity];
+                right = new int[capacity];
+                multiplier = new int[capacity];
+            }
+        }
+
+        /**
+         * Returns the node properties.
+         *
+         * @return the property of each node, -1 for a leaf
+         */
+        int[] property() {
+            return property;
+        }
+
+        /**
+         * Returns the split values and leaf offsets.
+         *
+         * @return the value of each node
+         */
+        int[] value() {
+            return value;
+        }
+
+        /**
+         * Returns the left children and leaf clusters.
+         *
+         * @return the left child of each decision, or the cluster of each leaf
+         */
+        int[] left() {
+            return left;
+        }
+
+        /**
+         * Returns the right children and leaf predictors.
+         *
+         * @return the right child of each decision, or the predictor of each leaf
+         */
+        int[] right() {
+            return right;
+        }
+
+        /**
+         * Returns the leaf multipliers.
+         *
+         * @return the multiplier of each leaf
+         */
+        int[] multiplier() {
+            return multiplier;
+        }
+
+        /**
+         * Returns the number of previous channels decisions read.
+         *
+         * @return the number of previous channels
+         */
+        int maxPrev() {
+            return maxPrev;
+        }
+
+        /**
+         * Returns whether the weighted predictor or its error property is used.
+         *
+         * @return whether the tree needs the weighted predictor
+         */
+        boolean usesWeighted() {
+            return usesWeighted;
+        }
+
+        /**
+         * Returns whether the tree is one libjxl's decoder reads through its gradient lookup table: every split is
+         * on the gradient property within the range of the table and every leaf is a gradient predictor without
+         * offset and with multiplier 1, so that the property is the one
+         * {@link Predictors#lookupGradient(int, int, int)} computes.
+         *
+         * @return whether the gradient lookup table reads the channel
+         */
+        boolean gradientLookup() {
+            return gradientLookup;
+        }
+
         /**
          * Returns whether the tree is a single leaf.
          *
