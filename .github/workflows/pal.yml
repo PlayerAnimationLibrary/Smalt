@@ -1,0 +1,59 @@
+name: Publish Smalt for PlayerAnimationLibrary
+
+# Builds pal/pom.xml, the part of the fork that PlayerAnimationLibrary reaches, and publishes it to
+# repo.redlance.org when asked to. A published version is not meant to be replaced: raise the version in pal/pom.xml
+# before publishing again.
+#
+# Organization secret: REDLANCE_PASSWORD, the password of the account that publishes.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to repo.redlance.org (unchecked builds the jar and keeps it with the run only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Branch
+        uses: actions/checkout@v7
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: jetbrains
+          java-version: 25
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ProGuard reads the classes of the JDK from its jmods, which not every distribution ships.
+      - name: Check the JDK ships jmods
+        run: test -f "$JAVA_HOME/jmods/java.base.jmod"
+
+      - name: Install the jars to shrink
+        run: mvn -B -ntp -pl core,image -am install -DskipTests -Dsmalt.java.release=25
+
+      - name: Build
+        if: ${{ !inputs.publish }}
+        run: mvn -B -ntp -f pal/pom.xml clean verify
+
+      - name: Keep the jar with the run
+        if: ${{ !inputs.publish }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smalt-for-playeranimationlibrary
+          path: pal/target/smalt-*.jar
+          if-no-files-found: error
+
+      - name: Publish
+        if: ${{ inputs.publish }}
+        run: mvn -B -ntp -s pal/settings.xml -f pal/pom.xml clean deploy
+        env:
+          MAVEN_USERNAME: ZigyTheBird
+          MAVEN_PASSWORD: ${{ secrets.REDLANCE_PASSWORD }}

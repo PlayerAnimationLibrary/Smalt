@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Maven settings for publishing pal/pom.xml: the account of repo.redlance.org comes from the environment, so no
+     credential is written to a file. Use: mvn -s pal/settings.xml -f pal/pom.xml deploy -->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+    <servers>
+        <server>
+            <id>redlance</id>
+            <username>${env.MAVEN_USERNAME}</username>
+            <password>${env.MAVEN_PASSWORD}</password>
+        </server>
+    </servers>
+</settings>

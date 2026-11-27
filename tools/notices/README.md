@@ -18,7 +18,10 @@ section; README.md thanks all of them under Acknowledgments. When unsure, keep t
 - `split-notices.py` writes each artifact's `src/main/resources/META-INF/THIRD-PARTY-NOTICES` with the sections
   whose packages it contains, plus the sections those refer to. It maps packages to artifacts from the source
   tree, writes that map to `packages.tsv` (generated, for reference), and fails when a `Derived Smalt packages:`
-  list names a package that does not exist.
+  list names a package that does not exist. The jar of the `pal` project holds a part of the core and image
+  artifacts, so its packages are those of `pal/target/shrunk.jar`, written to `pal-packages.tsv`, or that file
+  when the jar is not built; the build of `pal` runs the script and fails when its notices are not the committed
+  ones.
 
 Attribution has two parts, both required for a port: the ported file names its source in a `/* Ports ... */`
 comment above its `package` line (project and version, the files ported, copyright holder, license, and

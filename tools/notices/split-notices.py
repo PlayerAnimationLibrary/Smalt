@@ -12,11 +12,16 @@ reference. A token of a "Derived Smalt packages:" list that looks like a Smalt p
 a top-level Smalt package) but names no package of the tree fails the run, so a renamed or moved package
 cannot silently drop its notices; file names such as kiss_fft.c or vorbis-setup.bin.gz are not packages.
 
+The pal project publishes a jar that holds a part of the core and image artifacts, so its packages come from
+that jar, not from a source tree: when pal/target/shrunk.jar exists they are read from it and written to
+pal-packages.tsv, and otherwise that file is read. It gets the sections of the packages it holds.
+
 Usage: split-notices.py [smalt root]   (default: the repository this script lives in)
 """
 import os
 import re
 import sys
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if len(sys.argv) > 1 and sys.argv[1].startswith('-'):
@@ -67,13 +72,37 @@ def packages():
     return known
 
 
+def shrunk():
+    """Returns the packages, relative to BASE, of the jar of the pal project, or None without that project."""
+    project = os.path.join(ROOT, 'pal')
+    if not os.path.isdir(project):
+        return None
+    listing = os.path.join(HERE, 'pal-packages.tsv')
+    jar = os.path.join(project, 'target', 'shrunk.jar')
+    if os.path.exists(jar):
+        depth = len(BASE.split('.'))
+        with zipfile.ZipFile(jar) as archive:
+            found = {'.'.join(name.split('/')[depth:-1]) for name in archive.namelist()
+                     if name.endswith('.class') and name.startswith(BASE.replace('.', '/') + '/')}
+        with open(listing, 'w', encoding='utf-8', newline='\n') as sink:
+            sink.write('# Packages (relative to com.github.auties00.smalt) of the jar of the pal project. Generated '
+                       'by split-notices.py from pal/target/shrunk.jar; do not edit.\n')
+            for package in sorted(found):
+                sink.write(f'{package}\n')
+        return found
+    if not os.path.exists(listing):
+        sys.exit('build the pal project first: neither pal/target/shrunk.jar nor pal-packages.tsv exists')
+    with open(listing, encoding='utf-8') as source:
+        return {line.rstrip('\n') for line in source if not line.startswith('#')}
+
+
 def derived(number, text, known):
-    """Returns the artifacts of the packages a section's "Derived Smalt packages:" list names."""
+    """Returns the packages a section's "Derived Smalt packages:" list names."""
     tops = {package.split('.')[0] for package in known if package}
     found = set()
     for token in re.findall(r'[a-z][a-z0-9]*(?:\.[a-z0-9]+)+', text):
         if token in known:
-            found.add(known[token])
+            found.add(token)
         elif token.split('.')[-1] not in EXTENSIONS and token.split('.')[0] in tops:
             sys.exit(f'notice section {number} names {token}, which is not a package of the source tree')
     return found
@@ -91,15 +120,13 @@ def sections(lines):
     return lines[:starts[0]], result
 
 
-def render(artifact, header, chosen):
+def render(name, about, patents, header, chosen):
+    """Renders the notices of the artifact called name, which the sentence about describes."""
     numbers = {n for n, _ in chosen}
     kept = []
     for paragraph in '\n'.join(header[2:]).strip('\n').split('\n\n'):
         if paragraph.startswith('Smalt (https://'):
-            paragraph = '\n'.join(fill((f'Smalt {TITLE[artifact]} (Maven artifact {GROUP}:smalt-{artifact}, JPMS '
-                                        f'module {MODULE[artifact]}) is part of Smalt, a pure-Java media library '
-                                        f'(https://github.com/Auties00/Smalt), and is licensed under the MIT '
-                                        f'License.').split(), 79))
+            paragraph = '\n'.join(fill(about.split(), 79))
         elif paragraph.startswith('This software is based in part on the work of the Independent JPEG Group'):
             if not any('Independent JPEG Group' in '\n'.join(body[:3]) for _, body in chosen):
                 continue
@@ -110,12 +137,12 @@ def render(artifact, header, chosen):
                 if m and int(m.group(1)) in numbers:
                     rows.append(row)
             paragraph = '\n'.join(rows)
-        elif 'covered by patents' in paragraph and artifact != 'mpeg':
+        elif 'covered by patents' in paragraph and not patents:
             continue
         kept.append(paragraph)
     if not chosen:
         kept = [kept[0], 'This module contains no code derived from third-party projects.']
-    title = f'Smalt {TITLE[artifact]}: Third-Party Notices'
+    title = f'{name}: Third-Party Notices'
     out = [title, '=' * len(title), ''] + '\n\n'.join(kept).split('\n') + ['', '']
     for _, body in chosen:
         out.extend(body)
@@ -135,8 +162,9 @@ def main():
             sys.exit(f'notice section {number} names no known package')
         owners[number] = found
         refs[number] = {int(x) for x in re.findall(r'\b(?:see|in) sections? (\d+)(?![\w(])', joined)}
-    for artifact in CODE:
-        chosen = {n for n, arts in owners.items() if artifact in arts}
+
+    def write(directory, name, about, patents, held):
+        chosen = {n for n, packages in owners.items() if packages & held}
         grown = True
         while grown:
             grown = False
@@ -145,11 +173,24 @@ def main():
                     if r in owners:
                         chosen.add(r)
                         grown = True
-        target = os.path.join(ROOT, artifact, 'src', 'main', 'resources', 'META-INF', 'THIRD-PARTY-NOTICES')
+        target = os.path.join(ROOT, directory, 'src', 'main', 'resources', 'META-INF', 'THIRD-PARTY-NOTICES')
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, 'w', encoding='utf-8', newline='\n') as sink:
-            sink.write(render(artifact, header, [(n, b) for n, b in numbered if n in chosen]))
+            sink.write(render(name, about, patents, header, [(n, b) for n, b in numbered if n in chosen]))
         print('wrote', os.path.relpath(target, ROOT))
+
+    for artifact in CODE:
+        write(artifact, f'Smalt {TITLE[artifact]}',
+              f'Smalt {TITLE[artifact]} (Maven artifact {GROUP}:smalt-{artifact}, JPMS module {MODULE[artifact]}) is '
+              f'part of Smalt, a pure-Java media library (https://github.com/Auties00/Smalt), and is licensed under '
+              f'the MIT License.', artifact == 'mpeg', {package for package in known if known[package] == artifact})
+    held = shrunk()
+    if held is not None:
+        write('pal', 'Smalt for PlayerAnimationLibrary',
+              'Smalt for PlayerAnimationLibrary (Maven artifact org.redlance.smalt:smalt) holds the part of '
+              'Smalt Core and Smalt Image that PlayerAnimationLibrary uses, with the packages '
+              'com.github.auties00.smalt renamed to org.redlance.smalt. Smalt is a pure-Java media library '
+              '(https://github.com/Auties00/Smalt) licensed under the MIT License.', False, held)
 
 
 if __name__ == '__main__':

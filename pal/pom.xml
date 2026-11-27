@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- A project of its own, outside the reactor of Smalt: it takes the installed smalt-core and smalt-image jars and
+         publishes the part of them that PlayerAnimationLibrary reaches, as one jar without dependencies. See
+         README.md. -->
+    <groupId>org.redlance.smalt</groupId>
+    <artifactId>smalt</artifactId>
+    <version>0.1.0-pal.1</version>
+    <packaging>jar</packaging>
+
+    <name>Smalt for PlayerAnimationLibrary</name>
+    <description>The part of the PlayerAnimationLibrary fork of Smalt that PlayerAnimationLibrary reaches: the JPEG XL
+        codec, the PNG codec and what they use, with every unreachable class and member removed, in the packages
+        org.redlance.smalt</description>
+    <url>https://github.com/PlayerAnimationLibrary/Smalt</url>
+
+    <licenses>
+        <license>
+            <name>MIT</name>
+            <url>https://github.com/PlayerAnimationLibrary/Smalt/blob/HEAD/LICENSE</url>
+        </license>
+    </licenses>
+
+    <scm>
+        <connection>scm:git:github.com/PlayerAnimationLibrary/Smalt.git</connection>
+        <developerConnection>scm:git:github.com/PlayerAnimationLibrary/Smalt.git</developerConnection>
+        <url>https://github.com/PlayerAnimationLibrary/Smalt.git</url>
+    </scm>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <smalt.version>0.1.0-SNAPSHOT</smalt.version>
+        <proguard.version>7.10.0</proguard.version>
+    </properties>
+
+    <distributionManagement>
+        <repository>
+            <id>redlance</id>
+            <url>https://repo.redlance.org/public</url>
+        </repository>
+    </distributionManagement>
+
+    <build>
+        <plugins>
+            <!-- The two jars that are shrunk. They are not dependencies: what stays of them is inside this jar. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.11.0</version>
+                <executions>
+                    <execution>
+                        <id>full-jars</id>
+                        <phase>initialize</phase>
+                        <goals>
+                            <goal>copy</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/full</outputDirectory>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>com.github.auties00</groupId>
+                                    <artifactId>smalt-core</artifactId>
+                                    <version>${smalt.version}</version>
+                                    <destFileName>smalt-core.jar</destFileName>
+                                </artifactItem>
+                                <artifactItem>
+                                    <groupId>com.github.auties00</groupId>
+                                    <artifactId>smalt-image</artifactId>
+                                    <version>${smalt.version}</version>
+                                    <destFileName>smalt-image.jar</destFileName>
+                                </artifactItem>
+                            </artifactItems>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.2.0</version>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.guardsquare</groupId>
+                        <artifactId>proguard-base</artifactId>
+                        <version>${proguard.version}</version>
+                    </dependency>
+                </dependencies>
+                <executions>
+                    <execution>
+                        <id>shrink</id>
+                        <phase>generate-resources</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <exportAntProperties>true</exportAntProperties>
+                            <target>
+                                <!-- classes of an earlier run that the rules no longer keep must not stay -->
+                                <delete dir="${project.build.outputDirectory}"/>
+                                <java classname="proguard.ProGuard" fork="true" failonerror="true"
+                                      classpathref="maven.plugin.classpath" dir="${project.basedir}">
+                                    <arg value="@shrink.pro"/>
+                                </java>
+                                <unzip src="${project.build.directory}/shrunk.jar"
+                                       dest="${project.build.outputDirectory}"/>
+                                <copy file="${project.basedir}/../LICENSE"
+                                      tofile="${project.build.outputDirectory}/META-INF/LICENSE"/>
+                                <!-- the notices follow the packages of the jar just shrunk: they are written again
+                                     from it before the resources are copied, and a listing or notices that then
+                                     differ from the committed ones stop the build -->
+                                <exec executable="python3" dir="${project.basedir}/.." failonerror="true">
+                                    <arg value="tools/notices/split-notices.py"/>
+                                </exec>
+                                <exec executable="git" dir="${project.basedir}/.." failonerror="true">
+                                    <arg value="diff"/>
+                                    <arg value="--exit-code"/>
+                                    <arg value="--"/>
+                                    <arg value="tools/notices/pal-packages.tsv"/>
+                                    <arg value="pal/src/main/resources/META-INF/THIRD-PARTY-NOTICES"/>
+                                </exec>
+                                <!-- the commit of the fork the jar is built from, for its manifest -->
+                                <exec executable="git" dir="${project.basedir}" outputproperty="smalt.commit"
+                                      failonerror="true">
+                                    <arg value="rev-parse"/>
+                                    <arg value="HEAD"/>
+                                </exec>
+                                <exec executable="git" dir="${project.basedir}" outputproperty="smalt.changes"
+                                      failonerror="true">
+                                    <arg value="status"/>
+                                    <arg value="--porcelain"/>
+                                </exec>
+                                <condition property="smalt.tree" value="as committed" else="with uncommitted changes">
+                                    <equals arg1="${smalt.changes}" arg2=""/>
+                                </condition>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.5.1</version>
+                <configuration>
+                    <archive>
+                        <addMavenDescriptor>false</addMavenDescriptor>
+                        <manifestEntries>
+                            <Automatic-Module-Name>org.redlance.smalt</Automatic-Module-Name>
+                            <Smalt-Commit>${smalt.commit}</Smalt-Commit>
+                            <Smalt-Tree>${smalt.tree}</Smalt-Tree>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
+            </plugin>
+            <!-- The packages get names of their own, so that this part of a fork never stands in for Smalt, or
+                 clashes with it, where both are loaded. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.2</version>
+                <executions>
+                    <execution>
+                        <id>rename-packages</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <relocations>
+                                <relocation>
+                                    <pattern>com.github.auties00.smalt</pattern>
+                                    <shadedPattern>org.redlance.smalt</shadedPattern>
+                                </relocation>
+                            </relocations>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
