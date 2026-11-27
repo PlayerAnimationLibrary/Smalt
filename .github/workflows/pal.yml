@@ -55,5 +55,5 @@ jobs:
         if: ${{ inputs.publish }}
         run: mvn -B -ntp -s pal/settings.xml -f pal/pom.xml clean deploy
         env:
-          MAVEN_USERNAME: ZigyTheBird
+          MAVEN_USERNAME: dima_dencep
           MAVEN_PASSWORD: ${{ secrets.REDLANCE_PASSWORD }}
