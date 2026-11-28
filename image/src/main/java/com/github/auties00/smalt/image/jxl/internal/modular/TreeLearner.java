@@ -3,6 +3,8 @@
    JPEG XL Project Authors; BSD 3-Clause License. Modified for Smalt. */
 package com.github.auties00.smalt.image.jxl.internal.modular;
 
+import com.github.auties00.smalt.internal.task.ParallelBands;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -18,6 +20,23 @@ final class TreeLearner {
     private static final int PROPERTY_RANGE = 511;
 
     private static final int MAX_SAMPLES = 1 << 21;
+
+    /**
+     * The totals below which the search for a split keeps the terms of its entropy estimates.
+     *
+     * @implNote This implementation was measured with twelve threads on images of noise at effort 9. A 512x512 one
+     * took 2.4 s keeping no terms, 1.9 s keeping those of totals below 512 and 1.7 s below 2048; a 128x128 one
+     * allocated 20 MiB, 25 MiB and 103 MiB.
+     */
+    private static final int TERM_TOTALS = 512;
+
+    private static final int STATIC_CONSTANT = 0;
+
+    private static final int STATIC_SPLIT = 1;
+
+    private static final int NONSTATIC = 2;
+
+    private static final int NO_WEIGHTED = 3;
 
     private static final int[] WP_THRESHOLDS_16 = {-127, -63, -31, -15, -7, -3, -1, 0, 1, 3, 7, 15, 31, 63, 127};
 
@@ -50,6 +69,22 @@ final class TreeLearner {
 
     private int[] table;
 
+    /**
+     * The hash of each sample, which finds it in the table again; dropped with the table.
+     */
+    private int[] hashes;
+
+    /**
+     * The order a split puts the samples of its node in.
+     */
+    private int[] order;
+
+    private byte[] movedBytes;
+
+    private short[] movedShorts;
+
+    private int[] movedInts;
+
     private TreeLearner(int[] predictors, int[] props, int[][] thresholds) {
         this.predictors = predictors;
         this.props = props;
@@ -71,6 +106,7 @@ final class TreeLearner {
         nbits = new byte[predictors.length][1024];
         value = new short[props.length][1024];
         count = new int[1024];
+        hashes = new int[1024];
         table = new int[2048];
         Arrays.fill(table, -1);
     }
@@ -154,6 +190,7 @@ final class TreeLearner {
         var pixelFraction = (double) learner.totalSamples / Math.max(1, total);
         var required = pixelFraction * 0.9 + 0.1;
         learner.table = null;
+        learner.hashes = null;
         learner.findBestSplit((float) (settings.nodeThreshold() * required), settings.fastDecodeMultiplier(),
                 settings.maxNodes(), tree);
         return tree;
@@ -325,6 +362,7 @@ final class TreeLearner {
                 value[k] = Arrays.copyOf(value[k], grown);
             }
             count = Arrays.copyOf(count, grown);
+            hashes = Arrays.copyOf(hashes, grown);
         }
         for (var k = 0; k < predictors.length; k++) {
             var v = packSigned(pixel - pred[k]);
@@ -340,16 +378,18 @@ final class TreeLearner {
         if (size * 2 >= table.length) {
             rehash(table.length * 2);
         }
-        var h = hash(size) & (table.length - 1);
+        var hash = hash(size);
+        var h = hash & (table.length - 1);
         while (table[h] >= 0) {
             var other = table[h];
-            if (same(other, size)) {
+            if (hashes[other] == hash && same(other, size)) {
                 count[other]++;
                 return;
             }
             h = (h + 1) & (table.length - 1);
         }
         table[h] = size;
+        hashes[size] = hash;
         count[size] = 1;
         size++;
     }
@@ -358,7 +398,7 @@ final class TreeLearner {
         table = new int[capacity];
         Arrays.fill(table, -1);
         for (var i = 0; i < size; i++) {
-            var h = hash(i) & (capacity - 1);
+            var h = hashes[i] & (capacity - 1);
             while (table[h] >= 0) {
                 h = (h + 1) & (capacity - 1);
             }
@@ -412,25 +452,68 @@ final class TreeLearner {
         return 31 - Integer.numberOfLeadingZeros(value) - 3;
     }
 
-    private static double estimateBits(int[] counts, int offset, int n) {
-        long total = 0;
-        for (var i = 0; i < n; i++) {
-            total += counts[offset + i];
-        }
+    /**
+     * Estimates the bits that coding symbols takes.
+     *
+     * @param counts how often each symbol occurs
+     * @param offset the index of the count of the first symbol
+     * @param n the number of symbols
+     * @param total the sum of the counts
+     * @param terms the term of each count under each total below the length of this array, computed when it is
+     * first needed
+     * @return the estimate
+     */
+    private static double estimateBits(int[] counts, int offset, int n, long total, double[][] terms) {
         if (total == 0) {
             return 0;
         }
         var inv = 1.0 / total;
         var bits = 0.0;
+        if (total >= terms.length) {
+            for (var i = 0; i < n; i++) {
+                var c = counts[offset + i];
+                if (c != 0 && c != total) {
+                    bits -= term(c, inv);
+                }
+            }
+            return bits;
+        }
+        var kept = terms[(int) total];
+        if (kept == null) {
+            kept = terms[(int) total] = new double[(int) total];
+        }
         for (var i = 0; i < n; i++) {
             var c = counts[offset + i];
-            if (c == 0 || c == total) {
-                continue;
+            if (c != 0 && c != total) {
+                // a term is below zero, so a zero is one not computed yet
+                if (kept[c] == 0) {
+                    kept[c] = term(c, inv);
+                }
+                bits -= kept[c];
             }
-            var p = Math.max(c * inv, 1.0 / 4096);
-            bits -= c * StrictMath.log(p) * 1.4426950408889634;
         }
         return bits;
+    }
+
+    private static double term(int count, double inv) {
+        return count * StrictMath.log(Math.max(count * inv, 1.0 / 4096)) * 1.4426950408889634;
+    }
+
+    /**
+     * What the samples of a node add up to, which the search for its split reads.
+     *
+     * @param begin the first sample of the node
+     * @param end the sample after its last
+     * @param used the properties the decisions above the node test, one bit each
+     * @param counts the weight of each token under each predictor
+     * @param extra the extra bits of the samples under each predictor
+     * @param symbols the number of tokens counted for each predictor
+     * @param weight the weight of the samples
+     * @param predictor the predictor of the node
+     * @param changePenalty the bits a split is charged for changing the predictor
+     */
+    private record Tally(int begin, int end, long used, int[] counts, long[] extra, int symbols, long weight,
+                         int predictor, double changePenalty) {
     }
 
     private static final class Split {
@@ -460,6 +543,16 @@ final class TreeLearner {
         stack.add(new Node(0, 0, size, 0, 0));
         var numPred = predictors.length;
         var numProps = props.length;
+        long values = 0;
+        var mostValues = 0;
+        for (var t : thresholds) {
+            values += t.length + 1;
+            mostValues = Math.max(mostValues, t.length + 1);
+        }
+        var propertyValues = mostValues;
+        // one for each band the properties of a node may be searched in, the first also for the calling thread
+        var scratch = new Scratch[ParallelBands.bands(numProps, Long.MAX_VALUE)];
+        scratch[0] = new Scratch(propertyValues);
         while (!stack.isEmpty()) {
             var node = stack.removeLast();
             var pos = node.pos();
@@ -494,118 +587,48 @@ final class TreeLearner {
                     currentIndex = p;
                 }
             }
-            var baseBits = estimateBits(counts, currentIndex * maxSymbols, maxSymbols) + totExtra[currentIndex];
-            var staticConstant = new Split();
-            var staticSplit = new Split();
-            var nonstatic = new Split();
-            var nowp = new Split();
-            var changePenalty = 800.0 / (100.0 + threshold);
-            var countsAbove = new int[maxSymbols];
-            var countsBelow = new int[maxSymbols];
-            for (var prop = 0; prop < numProps && baseBits > threshold; prop++) {
-                var propSize = thresholds[prop].length + 1;
-                var used = new int[propSize];
-                var first = propSize;
-                var last = 0;
-                var v = value[prop];
-                for (var i = begin; i < end; i++) {
-                    var q = v[i];
-                    used[q]++;
-                    last = Math.max(last, q);
-                    first = Math.min(first, q);
-                }
-                if (last <= first) {
-                    continue;
-                }
-                var span = last - first;
-                var costL = new double[span];
-                var costR = new double[span];
-                var extraL = new double[span];
-                var extraR = new double[span];
-                var predL = new int[span];
-                var predR = new int[span];
-                Arrays.fill(costL, Double.MAX_VALUE);
-                Arrays.fill(costR, Double.MAX_VALUE);
-                var increase = new int[propSize * maxSymbols];
-                var extraIncrease = new long[propSize];
-                for (var p = 0; p < numPred; p++) {
-                    var t = token[p];
-                    var nb = nbits[p];
-                    for (var i = begin; i < end; i++) {
-                        var q = v[i];
-                        increase[q * maxSymbols + (t[i] & 0xFF)] += count[i];
-                        extraIncrease[q] += (long) nb[i] * count[i];
-                    }
-                    System.arraycopy(counts, p * maxSymbols, countsAbove, 0, maxSymbols);
-                    Arrays.fill(countsBelow, 0);
-                    long extraBelow = 0;
-                    for (var q = first; q < last; q++) {
-                        if (used[q] == 0) {
-                            continue;
+            long weight = 0;
+            for (var sym = 0; sym < maxSymbols; sym++) {
+                weight += counts[sym];
+            }
+            var baseBits = estimateBits(counts, currentIndex * maxSymbols, maxSymbols, weight, scratch[0].terms)
+                    + totExtra[currentIndex];
+            var splits = new Split[]{new Split(), new Split(), new Split(), new Split()};
+            if (baseBits > threshold) {
+                var tally = new Tally(begin, end, node.used(), counts, totExtra, maxSymbols, weight, currentPred,
+                        800.0 / (100.0 + threshold));
+                var samples = end - begin;
+                // the passes over the samples, and two entropy estimates for each value of each property
+                var work = (long) numProps * (numPred + 1) * samples
+                        + 2L * numPred * Math.min((long) numProps * samples, values) * Math.min(samples, maxSymbols);
+                var bands = ParallelBands.bands(numProps, work);
+                if (bands == 1) {
+                    search(0, numProps, tally, scratch[0], splits);
+                } else {
+                    var found = new Split[bands][];
+                    ParallelBands.run(bands, band -> {
+                        if (scratch[band] == null) {
+                            scratch[band] = new Scratch(propertyValues);
                         }
-                        extraBelow += extraIncrease[q];
-                        extraIncrease[q] = 0;
-                        for (var sym = 0; sym < maxSymbols; sym++) {
-                            var inc = increase[q * maxSymbols + sym];
-                            countsAbove[sym] -= inc;
-                            countsBelow[sym] += inc;
-                            increase[q * maxSymbols + sym] = 0;
+                        var mine = new Split[]{new Split(), new Split(), new Split(), new Split()};
+                        search(ParallelBands.start(band, bands, numProps),
+                                ParallelBands.start(band + 1, bands, numProps), tally, scratch[band], mine);
+                        found[band] = mine;
+                    });
+                    // the first property and value of the lowest cost win, as when one band searches them in order
+                    for (var mine : found) {
+                        for (var kind = 0; kind < splits.length; kind++) {
+                            if (mine[kind].cost() < splits[kind].cost()) {
+                                splits[kind] = mine[kind];
+                            }
                         }
-                        var rcost = estimateBits(countsAbove, 0, maxSymbols) + totExtra[p] - extraBelow;
-                        var lcost = estimateBits(countsBelow, 0, maxSymbols) + extraBelow;
-                        var penalty = 0.0;
-                        if (predictors[p] != currentPred && currentPred != Predictors.WEIGHTED) {
-                            penalty = changePenalty;
-                        }
-                        if (predictors[p] == Predictors.WEIGHTED) {
-                            penalty += 1e-8;
-                        }
-                        if (predictors[p] == Predictors.ZERO) {
-                            penalty -= 1e-8;
-                        }
-                        var k = q - first;
-                        if (rcost + penalty < costR[k] + extraR[k]) {
-                            costR[k] = rcost;
-                            extraR[k] = penalty;
-                            predR[k] = predictors[p];
-                        }
-                        if (lcost + penalty < costL[k] + extraL[k]) {
-                            costL[k] = lcost;
-                            extraL[k] = penalty;
-                            predL[k] = predictors[p];
-                        }
-                    }
-                    extraIncrease[last] = 0;
-                    for (var sym = 0; sym < maxSymbols; sym++) {
-                        increase[last * maxSymbols + sym] = 0;
-                    }
-                }
-                var split = begin;
-                for (var q = first; q < last; q++) {
-                    if (used[q] == 0) {
-                        continue;
-                    }
-                    split += used[q];
-                    var k = q - first;
-                    var rcost = costR[k];
-                    var lcost = costL[k];
-                    var addsWp = (props[prop] == 15 && (node.used() & (1L << prop)) == 0)
-                            || ((predL[k] == Predictors.WEIGHTED || predR[k] == Predictors.WEIGHTED)
-                            && currentPred != Predictors.WEIGHTED);
-                    var zeroEntropySide = rcost == 0 || lcost == 0;
-                    var best = props[prop] < 2 ? (zeroEntropySide ? staticConstant : staticSplit)
-                            : (addsWp ? nonstatic : nowp);
-                    if (lcost + rcost < best.cost()) {
-                        best.prop = prop;
-                        best.val = q;
-                        best.pos = split;
-                        best.lcost = lcost;
-                        best.lpred = predL[k];
-                        best.rcost = rcost;
-                        best.rpred = predR[k];
                     }
                 }
             }
+            var staticConstant = splits[STATIC_CONSTANT];
+            var staticSplit = splits[STATIC_SPLIT];
+            var nonstatic = splits[NONSTATIC];
+            var nowp = splits[NO_WEIGHTED];
             var best = nonstatic;
             if (nowp.cost() + threshold < baseBits && nowp.cost() <= fastDecodeMultiplier * best.cost()) {
                 best = nowp;
@@ -635,6 +658,145 @@ final class TreeLearner {
         }
     }
 
+    /**
+     * Searches a range of properties, in order, for the best split of a node of each kind, keeping a split only
+     * when it costs less than the one already found.
+     *
+     * @param from the first property to search
+     * @param to the property after the last to search
+     * @param tally what the samples of the node add up to
+     * @param scratch the arrays to work in, which no other search uses meanwhile
+     * @param splits the best split of each kind, updated
+     */
+    private void search(int from, int to, Tally tally, Scratch scratch, Split[] splits) {
+        var numPred = predictors.length;
+        var begin = tally.begin();
+        var end = tally.end();
+        var counts = tally.counts();
+        var totExtra = tally.extra();
+        var maxSymbols = tally.symbols();
+        var currentPred = tally.predictor();
+        var terms = scratch.terms;
+        scratch.reserve(maxSymbols);
+        var countsAbove = scratch.above;
+        var countsBelow = scratch.below;
+        var used = scratch.used;
+        var weights = scratch.weights;
+        for (var prop = from; prop < to; prop++) {
+            var propSize = thresholds[prop].length + 1;
+            Arrays.fill(used, 0, propSize, 0);
+            Arrays.fill(weights, 0, propSize, 0);
+            var first = propSize;
+            var last = 0;
+            var v = value[prop];
+            for (var i = begin; i < end; i++) {
+                var q = v[i];
+                used[q]++;
+                weights[q] += count[i];
+                last = Math.max(last, q);
+                first = Math.min(first, q);
+            }
+            if (last <= first) {
+                continue;
+            }
+            var span = last - first;
+            var costL = scratch.costL;
+            var costR = scratch.costR;
+            var extraL = scratch.extraL;
+            var extraR = scratch.extraR;
+            var predL = scratch.predL;
+            var predR = scratch.predR;
+            Arrays.fill(costL, 0, span, Double.MAX_VALUE);
+            Arrays.fill(costR, 0, span, Double.MAX_VALUE);
+            Arrays.fill(extraL, 0, span, 0);
+            Arrays.fill(extraR, 0, span, 0);
+            Arrays.fill(predL, 0, span, 0);
+            Arrays.fill(predR, 0, span, 0);
+            var increase = scratch.increase;
+            var extraIncrease = scratch.extraIncrease;
+            for (var p = 0; p < numPred; p++) {
+                var t = token[p];
+                var nb = nbits[p];
+                for (var i = begin; i < end; i++) {
+                    var q = v[i];
+                    increase[q * maxSymbols + (t[i] & 0xFF)] += count[i];
+                    extraIncrease[q] += (long) nb[i] * count[i];
+                }
+                System.arraycopy(counts, p * maxSymbols, countsAbove, 0, maxSymbols);
+                Arrays.fill(countsBelow, 0, maxSymbols, 0);
+                long extraBelow = 0;
+                long below = 0;
+                for (var q = first; q < last; q++) {
+                    if (used[q] == 0) {
+                        continue;
+                    }
+                    extraBelow += extraIncrease[q];
+                    extraIncrease[q] = 0;
+                    below += weights[q];
+                    for (var sym = 0; sym < maxSymbols; sym++) {
+                        var inc = increase[q * maxSymbols + sym];
+                        countsAbove[sym] -= inc;
+                        countsBelow[sym] += inc;
+                        increase[q * maxSymbols + sym] = 0;
+                    }
+                    var rcost = estimateBits(countsAbove, 0, maxSymbols, tally.weight() - below, terms) + totExtra[p]
+                            - extraBelow;
+                    var lcost = estimateBits(countsBelow, 0, maxSymbols, below, terms) + extraBelow;
+                    var penalty = 0.0;
+                    if (predictors[p] != currentPred && currentPred != Predictors.WEIGHTED) {
+                        penalty = tally.changePenalty();
+                    }
+                    if (predictors[p] == Predictors.WEIGHTED) {
+                        penalty += 1e-8;
+                    }
+                    if (predictors[p] == Predictors.ZERO) {
+                        penalty -= 1e-8;
+                    }
+                    var k = q - first;
+                    if (rcost + penalty < costR[k] + extraR[k]) {
+                        costR[k] = rcost;
+                        extraR[k] = penalty;
+                        predR[k] = predictors[p];
+                    }
+                    if (lcost + penalty < costL[k] + extraL[k]) {
+                        costL[k] = lcost;
+                        extraL[k] = penalty;
+                        predL[k] = predictors[p];
+                    }
+                }
+                extraIncrease[last] = 0;
+                for (var sym = 0; sym < maxSymbols; sym++) {
+                    increase[last * maxSymbols + sym] = 0;
+                }
+            }
+            var split = begin;
+            for (var q = first; q < last; q++) {
+                if (used[q] == 0) {
+                    continue;
+                }
+                split += used[q];
+                var k = q - first;
+                var rcost = costR[k];
+                var lcost = costL[k];
+                var addsWp = (props[prop] == 15 && (tally.used() & (1L << prop)) == 0)
+                        || ((predL[k] == Predictors.WEIGHTED || predR[k] == Predictors.WEIGHTED)
+                        && currentPred != Predictors.WEIGHTED);
+                var zeroEntropySide = rcost == 0 || lcost == 0;
+                var best = splits[props[prop] < 2 ? (zeroEntropySide ? STATIC_CONSTANT : STATIC_SPLIT)
+                        : (addsWp ? NONSTATIC : NO_WEIGHTED)];
+                if (lcost + rcost < best.cost()) {
+                    best.prop = prop;
+                    best.val = q;
+                    best.pos = split;
+                    best.lcost = lcost;
+                    best.lpred = predL[k];
+                    best.rcost = rcost;
+                    best.rpred = predR[k];
+                }
+            }
+        }
+    }
+
     private void partition(int begin, int end, int prop) {
         var v = value[prop];
         var buckets = new int[thresholds[prop].length + 2];
@@ -644,36 +806,96 @@ final class TreeLearner {
         for (var k = 1; k < buckets.length; k++) {
             buckets[k] += buckets[k - 1];
         }
-        var order = new int[end - begin];
+        var n = end - begin;
+        // the first node to split holds every sample, so the arrays moved through are made once
+        if (order == null) {
+            order = new int[n];
+            movedBytes = new byte[n];
+            movedShorts = new short[n];
+            movedInts = new int[n];
+        }
         for (var i = begin; i < end; i++) {
             order[buckets[v[i]]++] = i;
         }
-        permute(begin, order);
-    }
-
-    private void permute(int begin, int[] order) {
-        var n = order.length;
         for (var p = 0; p < predictors.length; p++) {
-            var t = new byte[n];
-            var nb = new byte[n];
-            for (var k = 0; k < n; k++) {
-                t[k] = token[p][order[k]];
-                nb[k] = nbits[p][order[k]];
-            }
-            System.arraycopy(t, 0, token[p], begin, n);
-            System.arraycopy(nb, 0, nbits[p], begin, n);
+            permute(token[p], begin, n);
+            permute(nbits[p], begin, n);
         }
         for (var q = 0; q < props.length; q++) {
-            var vv = new short[n];
+            var values = value[q];
             for (var k = 0; k < n; k++) {
-                vv[k] = value[q][order[k]];
+                movedShorts[k] = values[order[k]];
             }
-            System.arraycopy(vv, 0, value[q], begin, n);
+            System.arraycopy(movedShorts, 0, values, begin, n);
         }
-        var c = new int[n];
         for (var k = 0; k < n; k++) {
-            c[k] = count[order[k]];
+            movedInts[k] = count[order[k]];
         }
-        System.arraycopy(c, 0, count, begin, n);
+        System.arraycopy(movedInts, 0, count, begin, n);
+    }
+
+    private void permute(byte[] values, int begin, int n) {
+        for (var k = 0; k < n; k++) {
+            movedBytes[k] = values[order[k]];
+        }
+        System.arraycopy(movedBytes, 0, values, begin, n);
+    }
+
+    /**
+     * The arrays the search for the splits of a node works in, kept from one node to the next.
+     */
+    private static final class Scratch {
+        private final double[][] terms = new double[TERM_TOTALS][];
+
+        private final int[] used;
+
+        private final long[] weights;
+
+        private final long[] extraIncrease;
+
+        private final double[] costL;
+
+        private final double[] costR;
+
+        private final double[] extraL;
+
+        private final double[] extraR;
+
+        private final int[] predL;
+
+        private final int[] predR;
+
+        private int[] above = new int[0];
+
+        private int[] below = new int[0];
+
+        /**
+         * All zero between the predictors of a property, as is {@code extraIncrease}.
+         */
+        private int[] increase = new int[0];
+
+        /**
+         * Constructs arrays for properties of at most the given number of values.
+         */
+        private Scratch(int values) {
+            used = new int[values];
+            weights = new long[values];
+            extraIncrease = new long[values];
+            costL = new double[values];
+            costR = new double[values];
+            extraL = new double[values];
+            extraR = new double[values];
+            predL = new int[values];
+            predR = new int[values];
+        }
+
+        private void reserve(int symbols) {
+            if (above.length < symbols) {
+                var capacity = Math.max(symbols, above.length * 2);
+                above = new int[capacity];
+                below = new int[capacity];
+                increase = new int[used.length * capacity];
+            }
+        }
     }
 }

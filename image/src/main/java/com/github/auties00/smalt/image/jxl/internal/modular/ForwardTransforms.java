@@ -3,6 +3,8 @@
    PrepareStreamParams). Copyright the JPEG XL Project Authors; BSD 3-Clause License. Modified for Smalt. */
 package com.github.auties00.smalt.image.jxl.internal.modular;
 
+import com.github.auties00.smalt.internal.task.ParallelBands;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -35,6 +37,18 @@ public final class ForwardTransforms {
         if (type == 0) {
             return;
         }
+        var first = stream.channels.get(beginC);
+        var n = first.width * first.height;
+        transform(stream, beginC, type, new int[n], new int[n], new int[n]);
+        stream.addRct(beginC, type);
+    }
+
+    /**
+     * Replaces three channels of equal size by their reversible color transform of a nonzero type, written into the
+     * given arrays, without recording it.
+     */
+    private static void transform(ModularEncoder.Stream stream, int beginC, int type, int[] out0, int[] out1,
+                                  int[] out2) {
         var channels = stream.channels;
         var permutation = type / 7;
         var custom = type % 7;
@@ -46,9 +60,6 @@ public final class ForwardTransforms {
         var in1 = src[(permutation + 1 + permutation / 3) % 3];
         var in2 = src[(permutation + 2 - permutation / 3) % 3];
         var n = c0.width * c0.height;
-        var out0 = new int[n];
-        var out1 = new int[n];
-        var out2 = new int[n];
         var second = custom >> 1;
         var third = custom & 1;
         for (var i = 0; i < n; i++) {
@@ -79,7 +90,6 @@ public final class ForwardTransforms {
         channels.set(beginC, withData(c0, out0));
         channels.set(beginC + 1, withData(c1, out1));
         channels.set(beginC + 2, withData(c2, out2));
-        stream.addRct(beginC, type);
     }
 
     private static ModularChannel withData(ModularChannel c, int[] data) {
@@ -102,16 +112,20 @@ public final class ForwardTransforms {
         var saved = new ArrayList<>(stream.channels);
         var best = 0;
         var bestCost = Double.MAX_VALUE;
+        // every type is tried in the same three arrays; the type kept is then applied in arrays of its own
+        var first = saved.get(beginC);
+        var tried = new int[3][tries > 1 ? first.width * first.height : 0];
         for (var k = 0; k < Math.min(tries, RCT_ORDER.length); k++) {
             var type = RCT_ORDER[k];
-            rct(stream, beginC, type);
+            if (type != 0) {
+                transform(stream, beginC, type, tried[0], tried[1], tried[2]);
+            }
             var cost = estimateCost(stream);
             if (cost < bestCost) {
                 bestCost = cost;
                 best = type;
             }
             if (type != 0) {
-                stream.transforms.removeLast();
                 restore(stream, saved);
             }
         }
@@ -137,38 +151,28 @@ public final class ForwardTransforms {
         var histograms = new int[nc][128];
         var totals = new long[nc];
         for (var ch : stream.channels) {
-            var width = ch.width;
-            var data = ch.data;
-            if (data == null) {
+            if (ch.data == null) {
                 continue;
             }
-            for (var y = 0; y < ch.height; y++) {
-                var row = y * width;
-                for (var x = 0; x < width; x++) {
-                    var idx = row + x;
-                    long left = x > 0 ? data[idx - 1] : y > 0 ? data[idx - width] : 0;
-                    long top = y > 0 ? data[idx - width] : left;
-                    long topLeft = x > 0 && y > 0 ? data[idx - width - 1] : left;
-                    var maxDiff = Math.max(Math.max(left, top), topLeft) - Math.min(Math.min(left, top), topLeft);
-                    var ctx = 0;
-                    for (var c : COST_CUTOFFS) {
-                        if (c > maxDiff) {
-                            ctx++;
+            var height = ch.height;
+            var bands = ParallelBands.bands(height, (long) ch.width * height);
+            if (bands == 1) {
+                extra += countTokens(ch, 0, height, histograms, totals);
+            } else {
+                var bandHistograms = new int[bands][nc][128];
+                var bandTotals = new long[bands][nc];
+                var bandExtra = new long[bands];
+                ParallelBands.run(bands, band -> bandExtra[band] = countTokens(ch,
+                        ParallelBands.start(band, bands, height), ParallelBands.start(band + 1, bands, height),
+                        bandHistograms[band], bandTotals[band]));
+                for (var band = 0; band < bands; band++) {
+                    extra += bandExtra[band];
+                    for (var c = 0; c < nc; c++) {
+                        totals[c] += bandTotals[band][c];
+                        for (var token = 0; token < 128; token++) {
+                            histograms[c][token] += bandHistograms[band][c][token];
                         }
                     }
-                    var res = data[idx] - Predictors.gradient((int) top, (int) left, (int) topLeft);
-                    var v = (res << 1) ^ (res >> 31);
-                    int token;
-                    if (Integer.compareUnsigned(v, 16) < 0) {
-                        token = v;
-                    } else {
-                        var n = 31 - Integer.numberOfLeadingZeros(v);
-                        var m = v - (1 << n);
-                        token = 16 + ((n - 4) << 2) + (m >>> (n - 2));
-                        extra += n - 2;
-                    }
-                    histograms[ctx][token]++;
-                    totals[ctx]++;
                 }
             }
             for (var c = 0; c < nc; c++) {
@@ -178,6 +182,45 @@ public final class ForwardTransforms {
             }
         }
         return cost + extra;
+    }
+
+    /**
+     * Counts the tokens of a range of rows of a channel in the context of each, and returns their extra bits.
+     */
+    private static long countTokens(ModularChannel ch, int from, int to, int[][] histograms, long[] totals) {
+        long extra = 0;
+        var width = ch.width;
+        var data = ch.data;
+        for (var y = from; y < to; y++) {
+            var row = y * width;
+            for (var x = 0; x < width; x++) {
+                var idx = row + x;
+                long left = x > 0 ? data[idx - 1] : y > 0 ? data[idx - width] : 0;
+                long top = y > 0 ? data[idx - width] : left;
+                long topLeft = x > 0 && y > 0 ? data[idx - width - 1] : left;
+                var maxDiff = Math.max(Math.max(left, top), topLeft) - Math.min(Math.min(left, top), topLeft);
+                var ctx = 0;
+                for (var c : COST_CUTOFFS) {
+                    if (c > maxDiff) {
+                        ctx++;
+                    }
+                }
+                var res = data[idx] - Predictors.gradient((int) top, (int) left, (int) topLeft);
+                var v = (res << 1) ^ (res >> 31);
+                int token;
+                if (Integer.compareUnsigned(v, 16) < 0) {
+                    token = v;
+                } else {
+                    var n = 31 - Integer.numberOfLeadingZeros(v);
+                    var m = v - (1 << n);
+                    token = 16 + ((n - 4) << 2) + (m >>> (n - 2));
+                    extra += n - 2;
+                }
+                histograms[ctx][token]++;
+                totals[ctx]++;
+            }
+        }
+        return extra;
     }
 
     private static double entropy(int[] counts, long total) {

@@ -4,6 +4,8 @@
    Modified for Smalt. */
 package com.github.auties00.smalt.image.jxl.internal.encode;
 
+import com.github.auties00.smalt.internal.task.ParallelBands;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -583,7 +585,7 @@ public final class EntropyEncoder {
      * @param params the search parameters
      * @param streams the token streams
      * @param contextMap the cluster of each context
-     * @param clustered the distributions of the clusters, reused as scratch
+     * @param clustered the distributions of the clusters, which may be overwritten
      * @param usePrefix whether the distributions are prefix codes
      * @param lz77 whether the streams hold LZ77 copies
      * @return the configuration of each cluster
@@ -608,10 +610,66 @@ public final class EntropyEncoder {
         }
         var costs = new double[n];
         Arrays.fill(costs, Double.MAX_VALUE);
+        var maxAlpha = lz77 ? LZ77_MIN_SYMBOL : usePrefix ? PREFIX_MAX_ALPHABET : ANS_MAX_ALPHABET;
+        long tokens = 0;
+        for (var stream : streams) {
+            tokens += stream.size();
+        }
+        var bands = ParallelBands.bands(candidates.length, tokens * candidates.length);
+        if (bands == 1) {
+            cheapestConfigs(candidates, 0, candidates.length, streams, contextMap, clustered, maxAlpha, result, costs);
+            return result;
+        }
+        var bandResults = new int[bands][][];
+        var bandCosts = new double[bands][];
+        ParallelBands.run(bands, band -> {
+            var scratch = new ArrayList<Histogram>(n);
+            for (var c = 0; c < n; c++) {
+                scratch.add(new Histogram());
+            }
+            var bandResult = new int[n][];
+            Arrays.fill(bandResult, fallback);
+            var bandCost = new double[n];
+            Arrays.fill(bandCost, Double.MAX_VALUE);
+            cheapestConfigs(candidates, ParallelBands.start(band, bands, candidates.length),
+                    ParallelBands.start(band + 1, bands, candidates.length), streams, contextMap, scratch, maxAlpha,
+                    bandResult, bandCost);
+            bandResults[band] = bandResult;
+            bandCosts[band] = bandCost;
+        });
+        // the first candidate of the lowest cost wins, as when one band tries them all in order
+        for (var band = 0; band < bands; band++) {
+            for (var c = 0; c < n; c++) {
+                if (bandCosts[band][c] < costs[c]) {
+                    result[c] = bandResults[band][c];
+                    costs[c] = bandCosts[band][c];
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Tries a range of candidate configurations in order and keeps, for each cluster, the first of the lowest cost
+     * that beats the cost already recorded.
+     *
+     * @param candidates the candidate configurations
+     * @param from the first candidate to try
+     * @param to the candidate after the last to try
+     * @param streams the token streams
+     * @param contextMap the cluster of each context
+     * @param clustered one distribution per cluster, used as scratch
+     * @param maxAlpha the alphabet size a configuration must stay below
+     * @param result the configuration of each cluster, updated
+     * @param costs the cost of each cluster under its configuration, updated
+     */
+    private static void cheapestConfigs(int[][] candidates, int from, int to, List<Tokens> streams, int[] contextMap,
+                                        List<Histogram> clustered, int maxAlpha, int[][] result, double[] costs) {
+        var n = clustered.size();
         var extra = new long[n];
         var valid = new boolean[n];
-        var maxAlpha = lz77 ? LZ77_MIN_SYMBOL : usePrefix ? PREFIX_MAX_ALPHABET : ANS_MAX_ALPHABET;
-        for (var config : candidates) {
+        for (var k = from; k < to; k++) {
+            var config = candidates[k];
             Arrays.fill(valid, true);
             Arrays.fill(extra, 0);
             for (var h : clustered) {
@@ -648,7 +706,6 @@ public final class EntropyEncoder {
                 }
             }
         }
-        return result;
     }
 
     /**

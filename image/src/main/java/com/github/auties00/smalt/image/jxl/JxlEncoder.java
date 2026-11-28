@@ -51,7 +51,8 @@ import java.util.function.Function;
  * or XMP metadata, the options or conformance level 10 (see {@link JxlEncoderOptions#container()}) ask for an ISO
  * base media file format container.
  *
- * <p>Groups of the image are transformed, quantized and tokenized on the shared threads
+ * <p>Groups of the image are transformed, quantized and tokenized, and a lossless encode searches for its
+ * transforms, its tree and its distributions, on the shared threads
  * {@link com.github.auties00.smalt.MediaRuntime MediaRuntime} describes; the file does not depend on the thread
  * count. This class is thread-safe.
  */

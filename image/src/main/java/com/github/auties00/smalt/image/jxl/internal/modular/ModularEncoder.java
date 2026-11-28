@@ -455,9 +455,16 @@ public final class ModularEncoder {
             return;
         }
         ParallelBands.run(tokens.length, i -> {
-            var stream = new Tokens(1024);
-            tokenizeStream(streams.get(i), stream);
-            tokens[i] = stream;
+            var stream = streams.get(i);
+            long samples = 0;
+            for (var c = 0; c < stream.codedCount(); c++) {
+                var channel = stream.channels.get(c);
+                samples += (long) channel.width * channel.height;
+            }
+            // a sample is coded as one token
+            var coded = new Tokens((int) Math.min(samples, Integer.MAX_VALUE - 8));
+            tokenizeStream(stream, coded);
+            tokens[i] = coded;
         });
         streamTokens.addAll(List.of(tokens));
         treeCode = EntropyEncoder.build(treeTokens, 6, EntropyEncoder.Params.BEST);

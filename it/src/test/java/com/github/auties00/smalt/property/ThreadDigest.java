@@ -25,6 +25,7 @@ import com.github.auties00.smalt.image.jp2.Jp2EncoderOptions;
 import com.github.auties00.smalt.image.jpeg.JpegEncoder;
 import com.github.auties00.smalt.image.jpeg.JpegEncoderOptions;
 import com.github.auties00.smalt.image.jxl.JxlEncoder;
+import com.github.auties00.smalt.image.jxl.JxlEncoderOptions;
 import com.github.auties00.smalt.image.ops.ImageOps;
 import com.github.auties00.smalt.image.ops.ResizeFilter;
 import com.github.auties00.smalt.image.webp.WebpEncoder;
@@ -92,6 +93,8 @@ public final class ThreadDigest {
         }
         var jpeg = JpegEncoder.encode(picture, JpegEncoderOptions.ofProgressive(80));
         digests.put("jxl-recompress-encode", sha256(JxlEncoder.recompressJpeg(MediaSource.of(jpeg))));
+        digests.put("jxl-lossless-effort9-encode", sha256(JxlEncoder.encode(picture,
+                JxlEncoderOptions.lossless().toBuilder().effort(9).build())));
         for (var lossless : new boolean[]{false, true}) {
             var options = (lossless ? Jp2EncoderOptions.lossless() : Jp2EncoderOptions.lossy(12)).toBuilder()
                     .highThroughput(true).build();

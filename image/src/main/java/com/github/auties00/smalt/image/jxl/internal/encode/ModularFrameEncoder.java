@@ -7,6 +7,7 @@ import com.github.auties00.smalt.image.jxl.internal.modular.ForwardTransforms;
 import com.github.auties00.smalt.image.jxl.internal.modular.MaTree;
 import com.github.auties00.smalt.image.jxl.internal.modular.ModularChannel;
 import com.github.auties00.smalt.image.jxl.internal.modular.ModularEncoder;
+import com.github.auties00.smalt.internal.task.ParallelBands;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -153,11 +154,12 @@ final class ModularFrameEncoder {
             start++;
         }
         global.codeOnly(start);
-        for (var g = 0; g < numGroups; g++) {
+        var grouped = start;
+        ParallelBands.run(numGroups, g -> {
             var gx = g % groupsX;
             var gy = g / groupsX;
             var sub = new ArrayList<ModularChannel>();
-            for (var i = start; i < all.size(); i++) {
+            for (var i = grouped; i < all.size(); i++) {
                 var c = all.get(i);
                 var gw = groupDim >> c.hshift;
                 var gh = groupDim >> c.vshift;
@@ -176,19 +178,19 @@ final class ModularFrameEncoder {
                 sub.add(crop);
             }
             if (sub.isEmpty()) {
-                continue;
+                return;
             }
             var stream = new ModularEncoder.Stream(1 + 3 * numLf + 17 + g, sub);
             stream.bitDepth(bitDepth);
             if (effort >= 5) {
                 ForwardTransforms.tryPalettes(stream, bitDepth, 1 << 10, 80, costCheck);
             }
-            if (colorChannels == 3 && start == global.nbMeta() && stream.channels().size() - stream.nbMeta() >= 3
+            if (colorChannels == 3 && grouped == global.nbMeta() && stream.channels().size() - stream.nbMeta() >= 3
                     && sameSize(stream, stream.nbMeta(), 3)) {
                 ForwardTransforms.searchRct(stream, stream.nbMeta(), rctTries);
             }
             groupStreams[g] = stream;
-        }
+        });
         return new Prepared(global, groupStreams);
     }
 
