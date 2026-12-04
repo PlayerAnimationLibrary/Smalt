@@ -1114,6 +1114,19 @@ class JxlEncoderTest {
         }
 
         @Test
+        @DisplayName("writes to a sink the file it returns")
+        void sink() {
+            var source = photo(300, 260, true, 19);
+            var pixels = nativeCopy(tight(source));
+            for (var options : List.of(JxlEncoderOptions.lossless().toBuilder().effort(9).build(),
+                    JxlEncoderOptions.defaults())) {
+                var sink = com.github.auties00.smalt.io.MediaSink.memory();
+                JxlEncoder.encode(pixels, 300, 260, true, options, sink);
+                assertArrayEquals(JxlEncoder.encode(pixels, 300, 260, true, options), sink.toByteArray());
+            }
+        }
+
+        @Test
         @DisplayName("does not read the A samples of pixels without alpha")
         void alphaIgnored() {
             var source = photo(40, 30, false, 18);

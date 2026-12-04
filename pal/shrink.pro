@@ -50,9 +50,21 @@
     public static int parallelism();
 }
 
-# sources and pixels
+# sources, sinks and pixels
 -keep class com.github.auties00.smalt.io.MediaSource {
-    public static com.github.auties00.smalt.io.MediaSource of(byte[]);
+    public static com.github.auties00.smalt.io.MediaSource of(java.nio.ByteBuffer);
+    public static com.github.auties00.smalt.io.MediaSource of(java.lang.foreign.MemorySegment);
+    public static com.github.auties00.smalt.io.MediaSource of(java.io.InputStream, long,
+        com.github.auties00.smalt.io.StreamSourceOptions);
+    public int read(long, byte[], int, int);
+    public java.lang.foreign.MemorySegment readAll(com.github.auties00.smalt.MediaLimits, boolean);
+    public void close();
+}
+-keep class com.github.auties00.smalt.io.StreamSourceOptions {
+    public static com.github.auties00.smalt.io.StreamSourceOptions memoryOnly();
+}
+-keep class com.github.auties00.smalt.io.MediaSink {
+    public static com.github.auties00.smalt.io.MediaSink of(java.io.OutputStream);
     public void close();
 }
 -keep class com.github.auties00.smalt.image.DecodedPixels { public *; }
@@ -63,6 +75,7 @@
 -keep class com.github.auties00.smalt.image.ImageFormat {
     public static final com.github.auties00.smalt.image.ImageFormat JXL;
     public static final com.github.auties00.smalt.image.ImageFormat PNG;
+    public static final int DETECTION_LENGTH;
     public static java.util.Optional detect(byte[], int);
 }
 
@@ -73,8 +86,8 @@
     public static com.github.auties00.smalt.image.ImageInfo probe(com.github.auties00.smalt.io.MediaSource);
 }
 -keep class com.github.auties00.smalt.image.jxl.JxlEncoder {
-    public static byte[] encode(java.lang.foreign.MemorySegment, int, int, boolean,
-        com.github.auties00.smalt.image.jxl.JxlEncoderOptions);
+    public static void encode(java.lang.foreign.MemorySegment, int, int, boolean,
+        com.github.auties00.smalt.image.jxl.JxlEncoderOptions, com.github.auties00.smalt.io.MediaSink);
 }
 -keep class com.github.auties00.smalt.image.jxl.JxlEncoderOptions { public *; }
 -keep class com.github.auties00.smalt.image.jxl.JxlEncoderOptions$Builder { public *; }
@@ -84,6 +97,9 @@
 }
 
 # what only the tests of PlayerAnimationLibrary call
+-keep class com.github.auties00.smalt.io.StreamSourceOptions {
+    public static final long DEFAULT_MEMORY_BUDGET;
+}
 -keep class com.github.auties00.smalt.image.RgbaPicture {
     public static com.github.auties00.smalt.image.RgbaPicture of(int, int, int, byte[], boolean);
 }

@@ -134,19 +134,34 @@ public final class JxlEncoder {
      */
     public static byte[] encode(MemorySegment pixels, int width, int height, boolean hasAlpha,
                                 JxlEncoderOptions options) {
-        Objects.requireNonNull(options, "options");
-        if (width <= 0 || height <= 0) {
-            throw new IllegalArgumentException("image of " + width + "x" + height + " pixels");
-        }
-        checkSize(width, height);
-        if (4L * width * height > Integer.MAX_VALUE - 16) {
-            throw new MediaException.LimitExceeded("JPEG XL image of " + width + "x" + height
-                    + " pixels exceeds the largest Java array");
-        }
-        SharedSegments.requirePixels(pixels, width, height);
-        var file = file(options, options.isLossless(), profile -> PictureSource.ofRgba(pixels, 4L * width, width,
-                height, hasAlpha, profile, options.orientation().exifCode(), true));
+        var file = file(pixels, width, height, hasAlpha, options);
         return Guards.encoding("JPEG XL image", file::toByteArray);
+    }
+
+    /**
+     * Encodes 8-bit RGBA pixels held in memory and writes the file to a sink.
+     *
+     * <p>The pixels are read as {@link #encode(MemorySegment, int, int, boolean, JxlEncoderOptions)} reads them, and
+     * the bytes written are those it returns.
+     *
+     * @param pixels the pixels, at least {@code 4 * width * height} bytes that the calling thread may access; read
+     * only before the call returns, and not kept
+     * @param width the image width in pixels, positive
+     * @param height the image height in pixels, positive
+     * @param hasAlpha whether the A samples are coded
+     * @param options the encoder settings
+     * @param sink the output, written from its position and not closed
+     * @throws IllegalArgumentException if a side is not positive, the memory is shorter than four bytes per pixel or
+     * confined to another thread, or the color profile does not describe the channels
+     * @throws IllegalStateException if the memory's arena is closed
+     * @throws MediaException.LimitExceeded if a side exceeds 2^30 pixels, the pixels exceed the largest Java array,
+     * or encoding runs out of memory
+     * @throws MediaException.Io if writing the sink fails
+     */
+    public static void encode(MemorySegment pixels, int width, int height, boolean hasAlpha,
+                              JxlEncoderOptions options, MediaSink sink) {
+        Objects.requireNonNull(sink, "sink");
+        file(pixels, width, height, hasAlpha, options).writeTo(sink);
     }
 
     /**
@@ -233,6 +248,22 @@ public final class JxlEncoder {
         var lossless = isLossless(picture, options);
         return file(options, lossless, profile -> PictureSource.of(picture, profile, options.orientation().exifCode(),
                 lossless, true));
+    }
+
+    private static BitWriterChain file(MemorySegment pixels, int width, int height, boolean hasAlpha,
+                                       JxlEncoderOptions options) {
+        Objects.requireNonNull(options, "options");
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("image of " + width + "x" + height + " pixels");
+        }
+        checkSize(width, height);
+        if (4L * width * height > Integer.MAX_VALUE - 16) {
+            throw new MediaException.LimitExceeded("JPEG XL image of " + width + "x" + height
+                    + " pixels exceeds the largest Java array");
+        }
+        SharedSegments.requirePixels(pixels, width, height);
+        return file(options, options.isLossless(), profile -> PictureSource.ofRgba(pixels, 4L * width, width,
+                height, hasAlpha, profile, options.orientation().exifCode(), true));
     }
 
     /**
