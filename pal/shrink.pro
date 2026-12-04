@@ -52,6 +52,7 @@
 
 # sources, sinks and pixels
 -keep class com.github.auties00.smalt.io.MediaSource {
+    public static com.github.auties00.smalt.io.MediaSource of(byte[]);
     public static com.github.auties00.smalt.io.MediaSource of(java.nio.ByteBuffer);
     public static com.github.auties00.smalt.io.MediaSource of(java.lang.foreign.MemorySegment);
     public static com.github.auties00.smalt.io.MediaSource of(java.io.InputStream, long,
