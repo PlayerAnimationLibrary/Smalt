@@ -8,7 +8,7 @@
          README.md. -->
     <groupId>org.redlance.smalt</groupId>
     <artifactId>smalt</artifactId>
-    <version>0.1.0-pal.4</version>
+    <version>0.1.0-pal.5</version>
     <packaging>jar</packaging>
 
     <name>Smalt for PlayerAnimationLibrary</name>
