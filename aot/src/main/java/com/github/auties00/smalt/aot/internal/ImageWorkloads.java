@@ -795,14 +795,16 @@ final class ImageWorkloads {
 
     /**
      * Returns a workload that encodes a 640x360 picture with every fixed row filter and with the
-     * adaptive choice, a picture with alpha (also interlaced), a gray picture of 16 levels (4-bit
-     * grayscale), and a 16-bit picture, which it decodes back at 16 bits.
+     * adaptive choice, a picture with alpha (also interlaced, and its pixels from a direct buffer), a gray picture of
+     * 16 levels (4-bit grayscale), and a 16-bit picture, which it decodes back at 16 bits.
      *
      * @return the workload
      */
     private static TrainingWorkload pngEncode() {
         var opaque = SyntheticImages.rgba(SyntheticVideo.natural(640, 360, 1).getFirst(), false);
         var alpha = SyntheticImages.rgba(SyntheticVideo.natural(320, 240, 1).getFirst(), true);
+        var memory = MemorySegment.ofBuffer(ByteBuffer.allocateDirect(alpha.pixels().length).put(alpha.pixels())
+                .flip());
         var deep = SyntheticImages.deep(alpha);
         var gray = RgbaPicture.allocate(alpha.width(), alpha.height(), false);
         for (var y = 0; y < gray.height(); y++) {
@@ -823,6 +825,8 @@ final class ImageWorkloads {
             }
             Blackhole.consume(PngEncoder.encode(alpha, PngEncoderOptions.defaults()).length);
             Blackhole.consume(PngEncoder.encode(alpha, interlaced).length);
+            Blackhole.consume(PngEncoder.encode(memory, alpha.width(), alpha.height(), true,
+                    PngEncoderOptions.defaults()).length);
             Blackhole.consume(PngEncoder.encode(gray, PngEncoderOptions.defaults()).length);
             var file = PngEncoder.encode(deep, PngEncoderOptions.defaults());
             Blackhole.consume(PngDecoder.decode(MediaSource.of(file), highBitDepth).picture().width());

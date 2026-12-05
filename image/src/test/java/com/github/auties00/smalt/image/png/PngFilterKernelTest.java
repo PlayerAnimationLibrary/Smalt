@@ -244,6 +244,37 @@ class PngFilterKernelTest {
                 }
             }
         }
+
+        @ParameterizedTest(name = "distance {0}")
+        @ValueSource(ints = {1, 2, 3, 4, 6, 8})
+        @DisplayName("filter rows of native memory exactly like the scalar kernel, with equal costs")
+        void filter(int distance) {
+            var random = new Random(6000 + distance);
+            try (var arena = Arena.ofConfined()) {
+                for (var trial = 0; trial < 300; trial++) {
+                    var length = trial < 8 ? trial + 1 : distance * random.nextInt(1, 200);
+                    var rowOffset = random.nextInt(5);
+                    var priorOffset = random.nextInt(5);
+                    var row = bytes(random, rowOffset + length + random.nextInt(4));
+                    var prior = bytes(random, priorOffset + length + random.nextInt(4));
+                    var nativeRow = arena.allocate(row.length);
+                    MemorySegment.copy(row, 0, nativeRow, ValueLayout.JAVA_BYTE, 0, row.length);
+                    var nativePrior = arena.allocate(prior.length);
+                    MemorySegment.copy(prior, 0, nativePrior, ValueLayout.JAVA_BYTE, 0, prior.length);
+                    for (var type = 0; type <= 4; type++) {
+                        var expected = new byte[length + 1];
+                        var actual = new byte[length + 1];
+                        var expectedCost = forward(SCALAR, type, row, rowOffset, prior, priorOffset, length, distance,
+                                expected);
+                        var actualCost = PngFilters.filter(type, nativeRow, rowOffset, nativePrior, priorOffset, length,
+                                distance, actual);
+                        expected[0] = (byte) type;
+                        assertArrayEquals(expected, actual, "type " + type + " length " + length);
+                        assertEquals(expectedCost, actualCost, "cost of type " + type);
+                    }
+                }
+            }
+        }
     }
 
     private static void applySegment(int type, byte[] raw, int rawOffset, MemorySegment out, long outOffset,

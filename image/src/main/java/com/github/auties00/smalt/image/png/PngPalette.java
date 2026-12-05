@@ -1,7 +1,6 @@
 package com.github.auties00.smalt.image.png;
 
-import com.github.auties00.smalt.image.RgbaPicture;
-import com.github.auties00.smalt.internal.io.ByteArrays;
+import java.lang.foreign.MemorySegment;
 
 /**
  * Collects up to 256 distinct colors and maps each to its palette index.
@@ -72,22 +71,22 @@ final class PngPalette {
     }
 
     /**
-     * Collects and orders the palette of a picture.
+     * Collects and orders the palette of 8-bit pixels.
      *
-     * @param picture the picture whose colors are collected
+     * @param pixels the pixels whose colors are collected, packed RGBA
+     * @param stride the bytes from one row to the next
+     * @param width the width in pixels
+     * @param height the height in pixels
      * @param opaque whether alpha is ignored (every color gets alpha 255)
-     * @return the palette, or {@code null} when the picture has more than 256 distinct colors
+     * @return the palette, or {@code null} when the pixels have more than 256 distinct colors
      */
-    static PngPalette of(RgbaPicture picture, boolean opaque) {
+    static PngPalette of(MemorySegment pixels, long stride, int width, int height, boolean opaque) {
         var palette = new PngPalette();
-        var pixels = picture.pixels();
-        var stride = picture.stride();
-        var width = picture.width();
         var force = opaque ? 0xFF00_0000 : 0;
-        for (var y = 0; y < picture.height(); y++) {
+        for (var y = 0; y < height; y++) {
             var row = y * stride;
             for (var x = 0; x < width; x++) {
-                if (!palette.add(ByteArrays.i32le(pixels, row + x * 4) | force)) {
+                if (!palette.add(pixels.get(PngRowConverter.PIXEL, row + x * 4L) | force)) {
                     return null;
                 }
             }

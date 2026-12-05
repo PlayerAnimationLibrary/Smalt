@@ -25,7 +25,7 @@ public final class SharedSegments {
     /**
      * Checks that every thread may access a segment.
      *
-     * <p>Decoders read their sources and write their outputs from worker threads, so a segment of a
+     * <p>Codecs read their sources and write their outputs from worker threads, so a segment of a
      * confined arena would fail with {@link WrongThreadException} at its first access off the owner
      * thread; it is rejected here instead, with the reason.
      *
@@ -38,7 +38,7 @@ public final class SharedSegments {
     public static MemorySegment requireShareable(MemorySegment segment) {
         requireAlive(Objects.requireNonNull(segment, "segment"));
         if (!segment.isAccessibleBy(NON_OWNER)) {
-            throw new IllegalArgumentException("the segment is confined to one thread, but decoders use it from worker"
+            throw new IllegalArgumentException("the segment is confined to one thread, but codecs use it from worker"
                     + " threads: allocate it in a global, automatic or shared arena"
                     + " (Arena.global(), Arena.ofAuto() or Arena.ofShared())");
         }
@@ -62,6 +62,22 @@ public final class SharedSegments {
         if (!memory.isAccessibleBy(Thread.currentThread())) {
             throw new IllegalArgumentException("the segment is confined to another thread");
         }
+        return requireSize(memory, width, height, "the memory holds ");
+    }
+
+    /**
+     * Checks the memory an encoder reads the 8-bit RGBA pixels of an image from, on worker threads too.
+     *
+     * @param memory the memory holding the pixels
+     * @param width the width of the pixels to read
+     * @param height the height of the pixels to read
+     * @return {@code memory}
+     * @throws NullPointerException if {@code memory} is {@code null}
+     * @throws IllegalArgumentException if the memory is shorter than four bytes per pixel or confined to one thread
+     * @throws IllegalStateException if the memory's arena is closed
+     */
+    public static MemorySegment requireSharedPixels(MemorySegment memory, int width, int height) {
+        requireShareable(Objects.requireNonNull(memory, "pixels"));
         return requireSize(memory, width, height, "the memory holds ");
     }
 

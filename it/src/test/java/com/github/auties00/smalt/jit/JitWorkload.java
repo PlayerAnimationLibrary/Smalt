@@ -453,6 +453,8 @@ public final class JitWorkload {
             case "jxldecinto" -> ImageJitWorkloads.jxlDecodeInto(Integer.parseInt(options.getOrDefault("count", "2")));
             case "jxlencmem" -> ImageJitWorkloads.jxlEncodeFromMemory(
                     Integer.parseInt(options.getOrDefault("count", "2")));
+            case "pngencmem" -> ImageJitWorkloads.pngEncodeFromMemory(
+                    Integer.parseInt(options.getOrDefault("count", "2")));
             case "gifdec" -> ImageJitWorkloads.gifDecode(Integer.parseInt(options.getOrDefault("count", "4")));
             case "convert" -> ImageJitWorkloads.convert(Integer.parseInt(options.getOrDefault("count", "2")));
             case "effects" -> ImageJitWorkloads.effects(Integer.parseInt(options.getOrDefault("count", "1")));

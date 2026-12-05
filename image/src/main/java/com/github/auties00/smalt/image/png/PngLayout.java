@@ -6,6 +6,8 @@ import com.github.auties00.smalt.image.color.ColorProfile;
 import com.github.auties00.smalt.image.color.ProfileColorSpace;
 import com.github.auties00.smalt.internal.io.ByteArrays;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
 
 /**
@@ -46,9 +48,19 @@ final class PngLayout {
     }
 
     /**
-     * The 8-bit picture, or {@code null} for a 16-bit one.
+     * The pixels of an 8-bit picture, packed RGBA, or {@code null} for a 16-bit one.
      */
-    private final RgbaPicture narrow;
+    private final MemorySegment narrow;
+
+    /**
+     * The bytes from one row of {@link #narrow} to the next.
+     */
+    private final long narrowStride;
+
+    /**
+     * The 8-bit picture whose array {@link #narrow} is, or {@code null} when the pixels are not a picture's.
+     */
+    private final RgbaPicture picture;
 
     /**
      * The 16-bit picture, or {@code null} for an 8-bit one.
@@ -98,7 +110,9 @@ final class PngLayout {
     /**
      * Constructs a layout.
      *
-     * @param narrow the 8-bit picture, or {@code null}
+     * @param narrow the pixels of an 8-bit picture, or {@code null}
+     * @param narrowStride the bytes from one row of {@code narrow} to the next
+     * @param picture the 8-bit picture whose array {@code narrow} is, or {@code null}
      * @param wide the 16-bit picture, or {@code null}
      * @param colorType the color type
      * @param bitDepth the bit depth
@@ -106,9 +120,11 @@ final class PngLayout {
      * @param key the transparency key, or {@code null}
      * @param force the alpha forced into 8-bit colors
      */
-    private PngLayout(RgbaPicture narrow, Rgba16Picture wide, int colorType, int bitDepth, PngPalette palette,
-                      int[] key, int force) {
+    private PngLayout(MemorySegment narrow, long narrowStride, RgbaPicture picture, Rgba16Picture wide,
+                      int colorType, int bitDepth, PngPalette palette, int[] key, int force) {
         this.narrow = narrow;
+        this.narrowStride = narrowStride;
+        this.picture = picture;
         this.wide = wide;
         this.colorType = colorType;
         this.bitDepth = bitDepth;
@@ -129,7 +145,7 @@ final class PngLayout {
      * @return the copy, sharing the picture and palette
      */
     PngLayout copy() {
-        return new PngLayout(narrow, wide, colorType, bitDepth, palette, key, force);
+        return new PngLayout(narrow, narrowStride, picture, wide, colorType, bitDepth, palette, key, force);
     }
 
     /**
@@ -142,11 +158,44 @@ final class PngLayout {
      * @throws IllegalArgumentException if the profile is a gray profile and the picture is not gray
      */
     static PngLayout of(RgbaPicture picture, ColorProfile profile) {
-        var width = picture.width();
-        var height = picture.height();
-        var pixels = picture.pixels();
-        var stride = picture.stride();
-        var force = picture.hasAlpha() ? 0 : 0xFF00_0000;
+        return of(MemorySegment.ofArray(picture.pixels()), picture.stride(), picture.width(), picture.height(),
+                picture.hasAlpha(), picture, profile);
+    }
+
+    /**
+     * Chooses the format of 8-bit pixels held in memory, as {@link #of(RgbaPicture, ColorProfile)} chooses it for a
+     * picture of the same pixels.
+     *
+     * @param pixels the pixels, packed RGBA
+     * @param stride the bytes from one row to the next
+     * @param width the width in pixels
+     * @param height the height in pixels
+     * @param hasAlpha whether the A samples are taken; otherwise every pixel is opaque
+     * @param profile the ICC profile to embed, which restricts the color types, or {@code null}
+     * @return the layout
+     * @throws IllegalArgumentException if the profile is a gray profile and the pixels are not gray
+     */
+    static PngLayout of(MemorySegment pixels, long stride, int width, int height, boolean hasAlpha,
+                        ColorProfile profile) {
+        return of(pixels, stride, width, height, hasAlpha, null, profile);
+    }
+
+    /**
+     * Chooses the format of 8-bit pixels.
+     *
+     * @param pixels the pixels, packed RGBA
+     * @param stride the bytes from one row to the next
+     * @param width the width in pixels
+     * @param height the height in pixels
+     * @param hasAlpha whether the A samples are taken; otherwise every pixel is opaque
+     * @param picture the picture whose array the pixels are, or {@code null}
+     * @param profile the ICC profile to embed, which restricts the color types, or {@code null}
+     * @return the layout
+     * @throws IllegalArgumentException if the profile is a gray profile and the pixels are not gray
+     */
+    private static PngLayout of(MemorySegment pixels, long stride, int width, int height, boolean hasAlpha,
+                                RgbaPicture picture, ColorProfile profile) {
+        var force = hasAlpha ? 0 : 0xFF00_0000;
         var gray = true;
         var levels = 0;
         var binary = true;
@@ -156,7 +205,7 @@ final class PngLayout {
         for (var y = 0; y < height; y++) {
             var row = y * stride;
             for (var x = 0; x < width; x++) {
-                var color = ByteArrays.i32le(pixels, row + x * 4) | force;
+                var color = pixels.get(PngRowConverter.PIXEL, row + x * 4L) | force;
                 var r = color & 0xFF;
                 var rgb = color & 0xFF_FFFF;
                 gray &= rgb == r * 0x01_0101;
@@ -175,8 +224,8 @@ final class PngLayout {
             }
         }
         var opaque = binary && !transparent;
-        var keyed = binary && transparent && !conflict && !opaqueHas(picture, keyColor);
-        var palette = PngPalette.of(picture, !picture.hasAlpha());
+        var keyed = binary && transparent && !conflict && !opaqueHas(pixels, stride, width, height, keyColor);
+        var palette = PngPalette.of(pixels, stride, width, height, !hasAlpha);
         var choice = new Choice(width, height, profile);
         if (choice.allowsGray(gray)) {
             var depth = 8;
@@ -218,7 +267,7 @@ final class PngLayout {
                 key = new int[]{keyColor & 0xFF, (keyColor >>> 8) & 0xFF, (keyColor >>> 16) & 0xFF};
             }
         }
-        return new PngLayout(picture, null, choice.type, choice.depth,
+        return new PngLayout(pixels, stride, picture, null, choice.type, choice.depth,
                 choice.type == PngHeader.PALETTE ? palette : null, key, force);
     }
 
@@ -280,22 +329,24 @@ final class PngLayout {
             key = choice.type == PngHeader.GRAY ? new int[]{r}
                     : new int[]{r, (int) (keyColor >>> 16) & 0xFFFF, (int) keyColor & 0xFFFF};
         }
-        return new PngLayout(null, picture, choice.type, 16, null, key, 0);
+        return new PngLayout(null, 0, null, picture, choice.type, 16, null, key, 0);
     }
 
     /**
-     * Returns whether an opaque pixel of an 8-bit picture has a color.
+     * Returns whether an opaque pixel of 8-bit pixels has a color.
      *
-     * @param picture the picture, whose alpha is binary
+     * @param pixels the pixels, packed RGBA, whose alpha is binary
+     * @param stride the bytes from one row to the next
+     * @param width the width in pixels
+     * @param height the height in pixels
      * @param rgb the packed red, green and blue samples
      * @return {@code true} if some pixel of alpha 255 has that color
      */
-    private static boolean opaqueHas(RgbaPicture picture, int rgb) {
-        var pixels = picture.pixels();
-        for (var y = 0; y < picture.height(); y++) {
-            var row = y * picture.stride();
-            for (var x = 0; x < picture.width(); x++) {
-                var color = ByteArrays.i32le(pixels, row + x * 4);
+    private static boolean opaqueHas(MemorySegment pixels, long stride, int width, int height, int rgb) {
+        for (var y = 0; y < height; y++) {
+            var row = y * stride;
+            for (var x = 0; x < width; x++) {
+                var color = pixels.get(PngRowConverter.PIXEL, row + x * 4L);
                 if (color == (0xFF00_0000 | rgb)) {
                     return true;
                 }
@@ -370,17 +421,31 @@ final class PngLayout {
     }
 
     /**
-     * {@return whether the scanlines of a non-interlaced image are the 8-bit picture's own rows}
+     * {@return whether the scanlines of a non-interlaced image are the rows of the 8-bit pixels}
      */
     boolean direct() {
         return narrow != null && colorType == PngHeader.RGBA;
     }
 
     /**
-     * {@return the 8-bit picture, or {@code null} for a 16-bit one}
+     * {@return the 8-bit picture whose array the pixels are, or {@code null}}
      */
     RgbaPicture directPicture() {
+        return picture;
+    }
+
+    /**
+     * {@return the 8-bit pixels, packed RGBA, or {@code null} for a 16-bit picture}
+     */
+    MemorySegment directPixels() {
         return narrow;
+    }
+
+    /**
+     * {@return the bytes from one row of the 8-bit pixels to the next}
+     */
+    long directStride() {
+        return narrowStride;
     }
 
     /**
@@ -440,38 +505,38 @@ final class PngLayout {
      * @param target the destination
      */
     private void packNarrow(int y, int x0, int dx, int count, byte[] target) {
-        var pixels = narrow.pixels();
-        var base = y * narrow.stride() + x0 * 4;
-        var step = dx * 4;
+        var pixels = narrow;
+        var base = y * narrowStride + x0 * 4L;
+        var step = dx * 4L;
         switch (colorType) {
             case PngHeader.RGBA -> {
                 if (dx == 1) {
-                    System.arraycopy(pixels, base, target, 0, count * 4);
+                    MemorySegment.copy(pixels, ValueLayout.JAVA_BYTE, base, target, 0, count * 4);
                 } else {
                     for (var i = 0; i < count; i++) {
-                        System.arraycopy(pixels, base + i * step, target, i * 4, 4);
+                        MemorySegment.copy(pixels, ValueLayout.JAVA_BYTE, base + i * step, target, i * 4, 4);
                     }
                 }
             }
             case PngHeader.RGB -> {
                 for (var i = 0; i < count; i++) {
                     var s = base + i * step;
-                    target[i * 3] = pixels[s];
-                    target[i * 3 + 1] = pixels[s + 1];
-                    target[i * 3 + 2] = pixels[s + 2];
+                    target[i * 3] = pixels.get(ValueLayout.JAVA_BYTE, s);
+                    target[i * 3 + 1] = pixels.get(ValueLayout.JAVA_BYTE, s + 1);
+                    target[i * 3 + 2] = pixels.get(ValueLayout.JAVA_BYTE, s + 2);
                 }
             }
             case PngHeader.GRAY_ALPHA -> {
                 for (var i = 0; i < count; i++) {
                     var s = base + i * step;
-                    target[i * 2] = pixels[s];
-                    target[i * 2 + 1] = pixels[s + 3];
+                    target[i * 2] = pixels.get(ValueLayout.JAVA_BYTE, s);
+                    target[i * 2 + 1] = pixels.get(ValueLayout.JAVA_BYTE, s + 3);
                 }
             }
             case PngHeader.GRAY -> {
                 if (bitDepth == 8) {
                     for (var i = 0; i < count; i++) {
-                        target[i] = pixels[base + i * step];
+                        target[i] = pixels.get(ValueLayout.JAVA_BYTE, base + i * step);
                     }
                 } else {
                     var divisor = 255 / ((1 << bitDepth) - 1);
@@ -479,7 +544,8 @@ final class PngLayout {
                     var bits = 0;
                     var t = 0;
                     for (var i = 0; i < count; i++) {
-                        accumulator = accumulator << bitDepth | (pixels[base + i * step] & 0xFF) / divisor;
+                        accumulator = accumulator << bitDepth
+                                | (pixels.get(ValueLayout.JAVA_BYTE, base + i * step) & 0xFF) / divisor;
                         bits += bitDepth;
                         if (bits == 8) {
                             target[t++] = (byte) accumulator;
@@ -497,7 +563,7 @@ final class PngLayout {
                 var bits = 0;
                 var t = 0;
                 for (var i = 0; i < count; i++) {
-                    var color = ByteArrays.i32le(pixels, base + i * step) | force;
+                    var color = pixels.get(PngRowConverter.PIXEL, base + i * step) | force;
                     if (color != lastColor || lastIndex < 0) {
                         lastColor = color;
                         lastIndex = palette.indexOf(color);

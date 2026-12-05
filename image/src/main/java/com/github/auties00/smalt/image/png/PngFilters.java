@@ -1,5 +1,7 @@
 package com.github.auties00.smalt.image.png;
 
+import java.lang.foreign.MemorySegment;
+
 /**
  * Filters scanlines for the PNG and APNG encoders: one filter type, or the cheapest of the five.
  *
@@ -82,6 +84,62 @@ final class PngFilters {
         var bestCost = Integer.MAX_VALUE;
         for (var type = 0; type < TYPES; type++) {
             var cost = filter(kernel, type, row, rowOffset, prior, priorOffset, rowBytes, distance, candidates[type]);
+            if (cost < bestCost) {
+                bestCost = cost;
+                best = type;
+            }
+        }
+        return candidates[best];
+    }
+
+    /**
+     * Applies one filter type to a scanline held in a segment, as
+     * {@link #filter(PngFilterKernel, int, byte[], int, byte[], int, int, int, byte[])} applies it to an array.
+     *
+     * @param type the filter type, from 0 to 4
+     * @param row the segment holding the scanline
+     * @param rowOffset the offset of its first byte
+     * @param prior the segment holding the prior scanline, unfiltered; all zero for the first scanline
+     * @param priorOffset the offset of its first byte
+     * @param rowBytes the scanline length in bytes
+     * @param distance the filter distance in bytes, from 1 to 8
+     * @param target receives the type byte followed by the filtered bytes
+     * @return the filter cost of the filtered bytes
+     */
+    static int filter(int type, MemorySegment row, long rowOffset, MemorySegment prior, long priorOffset,
+                      int rowBytes, int distance, byte[] target) {
+        target[0] = (byte) type;
+        return switch (type) {
+            case 0 -> ScalarPngFilterKernel.filterNone(row, rowOffset, rowBytes, target, 1);
+            case 1 -> ScalarPngFilterKernel.filterSub(row, rowOffset, rowBytes, distance, target, 1);
+            case 2 -> ScalarPngFilterKernel.filterUp(row, rowOffset, prior, priorOffset, rowBytes, target, 1);
+            case 3 -> ScalarPngFilterKernel.filterAverage(row, rowOffset, prior, priorOffset, rowBytes, distance,
+                    target, 1);
+            default -> ScalarPngFilterKernel.filterPaeth(row, rowOffset, prior, priorOffset, rowBytes, distance,
+                    target, 1);
+        };
+    }
+
+    /**
+     * Filters a scanline held in a segment with every filter type and returns the one of least cost, the lowest
+     * type on a tie, as {@link #filterAdaptive(PngFilterKernel, byte[], int, byte[], int, int, int, byte[][])} does
+     * for an array.
+     *
+     * @param row the segment holding the scanline
+     * @param rowOffset the offset of its first byte
+     * @param prior the segment holding the prior scanline, unfiltered; all zero for the first scanline
+     * @param priorOffset the offset of its first byte
+     * @param rowBytes the scanline length in bytes
+     * @param distance the filter distance in bytes, from 1 to 8
+     * @param candidates {@value #TYPES} arrays of at least {@code rowBytes + 1} bytes, one per type
+     * @return the element of {@code candidates} holding the chosen filtered scanline
+     */
+    static byte[] filterAdaptive(MemorySegment row, long rowOffset, MemorySegment prior, long priorOffset,
+                                 int rowBytes, int distance, byte[][] candidates) {
+        var best = 0;
+        var bestCost = Integer.MAX_VALUE;
+        for (var type = 0; type < TYPES; type++) {
+            var cost = filter(type, row, rowOffset, prior, priorOffset, rowBytes, distance, candidates[type]);
             if (cost < bestCost) {
                 bestCost = cost;
                 best = type;

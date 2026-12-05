@@ -8,7 +8,8 @@ import java.lang.foreign.ValueLayout;
  * {@link PngFilterKernel} is tested against.
  *
  * <p>The static {@code unfilter} methods reconstruct into a memory segment, reading the prior scanline from a
- * segment, with the arithmetic of the array methods; they serve decoding into caller memory.
+ * segment, with the arithmetic of the array methods; they serve decoding into caller memory. The static
+ * {@code filter} methods filter a scanline held in a segment the same way; they serve encoding caller memory.
  *
  * @implNote This implementation keeps the array methods apart from the segment ones, as {@link PngRowConverter}
  * keeps its conversions, for the measurement noted there.
@@ -274,6 +275,149 @@ final class ScalarPngFilterKernel implements PngFilterKernel {
             var a = row[offset + i - distance] & 0xFF;
             var b = prior[priorOffset + i] & 0xFF;
             var value = (byte) (row[offset + i] - ((a + b) >>> 1));
+            out[outOffset + i] = value;
+            sum += cost(value);
+        }
+        return sum;
+    }
+
+    /**
+     * Copies a scanline held in a segment unfiltered, as {@link #filterNone(byte[], int, int, byte[], int)} does.
+     *
+     * @param row the segment holding the scanline
+     * @param offset the offset of its first byte
+     * @param length the number of bytes in the scanline
+     * @param out the destination
+     * @param outOffset the index of the first destination byte
+     * @return the filter cost of the copied bytes
+     */
+    static int filterNone(MemorySegment row, long offset, int length, byte[] out, int outOffset) {
+        var sum = 0;
+        for (var i = 0; i < length; i++) {
+            var value = row.get(ValueLayout.JAVA_BYTE, offset + i);
+            out[outOffset + i] = value;
+            sum += cost(value);
+        }
+        return sum;
+    }
+
+    /**
+     * Applies the Sub filter to a scanline held in a segment, as
+     * {@link #filterSub(byte[], int, int, int, byte[], int)} does.
+     *
+     * @param row the segment holding the scanline
+     * @param offset the offset of its first byte
+     * @param length the number of bytes in the scanline
+     * @param distance the filter distance, from 1 to 8
+     * @param out the destination
+     * @param outOffset the index of the first destination byte
+     * @return the filter cost of the filtered bytes
+     */
+    static int filterSub(MemorySegment row, long offset, int length, int distance, byte[] out, int outOffset) {
+        var sum = 0;
+        var head = Math.min(distance, length);
+        for (var i = 0; i < head; i++) {
+            var value = row.get(ValueLayout.JAVA_BYTE, offset + i);
+            out[outOffset + i] = value;
+            sum += cost(value);
+        }
+        for (var i = head; i < length; i++) {
+            var value = (byte) (row.get(ValueLayout.JAVA_BYTE, offset + i)
+                    - row.get(ValueLayout.JAVA_BYTE, offset + i - distance));
+            out[outOffset + i] = value;
+            sum += cost(value);
+        }
+        return sum;
+    }
+
+    /**
+     * Applies the Up filter to a scanline held in a segment, as
+     * {@link #filterUp(byte[], int, byte[], int, int, byte[], int)} does.
+     *
+     * @param row the segment holding the scanline
+     * @param offset the offset of its first byte
+     * @param prior the segment holding the prior scanline, unfiltered
+     * @param priorOffset the offset of its first byte
+     * @param length the number of bytes in the scanline
+     * @param out the destination
+     * @param outOffset the index of the first destination byte
+     * @return the filter cost of the filtered bytes
+     */
+    static int filterUp(MemorySegment row, long offset, MemorySegment prior, long priorOffset, int length, byte[] out,
+                        int outOffset) {
+        var sum = 0;
+        for (var i = 0; i < length; i++) {
+            var value = (byte) (row.get(ValueLayout.JAVA_BYTE, offset + i)
+                    - prior.get(ValueLayout.JAVA_BYTE, priorOffset + i));
+            out[outOffset + i] = value;
+            sum += cost(value);
+        }
+        return sum;
+    }
+
+    /**
+     * Applies the Average filter to a scanline held in a segment, as
+     * {@link #filterAverage(byte[], int, byte[], int, int, int, byte[], int)} does.
+     *
+     * @param row the segment holding the scanline
+     * @param offset the offset of its first byte
+     * @param prior the segment holding the prior scanline, unfiltered
+     * @param priorOffset the offset of its first byte
+     * @param length the number of bytes in the scanline
+     * @param distance the filter distance, from 1 to 8
+     * @param out the destination
+     * @param outOffset the index of the first destination byte
+     * @return the filter cost of the filtered bytes
+     */
+    static int filterAverage(MemorySegment row, long offset, MemorySegment prior, long priorOffset, int length,
+                             int distance, byte[] out, int outOffset) {
+        var sum = 0;
+        var head = Math.min(distance, length);
+        for (var i = 0; i < head; i++) {
+            var b = prior.get(ValueLayout.JAVA_BYTE, priorOffset + i) & 0xFF;
+            var value = (byte) (row.get(ValueLayout.JAVA_BYTE, offset + i) - (b >>> 1));
+            out[outOffset + i] = value;
+            sum += cost(value);
+        }
+        for (var i = head; i < length; i++) {
+            var a = row.get(ValueLayout.JAVA_BYTE, offset + i - distance) & 0xFF;
+            var b = prior.get(ValueLayout.JAVA_BYTE, priorOffset + i) & 0xFF;
+            var value = (byte) (row.get(ValueLayout.JAVA_BYTE, offset + i) - ((a + b) >>> 1));
+            out[outOffset + i] = value;
+            sum += cost(value);
+        }
+        return sum;
+    }
+
+    /**
+     * Applies the Paeth filter to a scanline held in a segment, as
+     * {@link #filterPaeth(byte[], int, byte[], int, int, int, byte[], int)} does.
+     *
+     * @param row the segment holding the scanline
+     * @param offset the offset of its first byte
+     * @param prior the segment holding the prior scanline, unfiltered
+     * @param priorOffset the offset of its first byte
+     * @param length the number of bytes in the scanline
+     * @param distance the filter distance, from 1 to 8
+     * @param out the destination
+     * @param outOffset the index of the first destination byte
+     * @return the filter cost of the filtered bytes
+     */
+    static int filterPaeth(MemorySegment row, long offset, MemorySegment prior, long priorOffset, int length,
+                           int distance, byte[] out, int outOffset) {
+        var sum = 0;
+        var head = Math.min(distance, length);
+        for (var i = 0; i < head; i++) {
+            var value = (byte) (row.get(ValueLayout.JAVA_BYTE, offset + i)
+                    - prior.get(ValueLayout.JAVA_BYTE, priorOffset + i));
+            out[outOffset + i] = value;
+            sum += cost(value);
+        }
+        for (var i = head; i < length; i++) {
+            var a = row.get(ValueLayout.JAVA_BYTE, offset + i - distance) & 0xFF;
+            var b = prior.get(ValueLayout.JAVA_BYTE, priorOffset + i) & 0xFF;
+            var c = prior.get(ValueLayout.JAVA_BYTE, priorOffset + i - distance) & 0xFF;
+            var value = (byte) (row.get(ValueLayout.JAVA_BYTE, offset + i) - paeth(a, b, c));
             out[outOffset + i] = value;
             sum += cost(value);
         }

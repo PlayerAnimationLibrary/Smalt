@@ -16,6 +16,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -161,6 +164,91 @@ class PngEncoderTest {
                 assertEquals(source[i], decoded[i]);
                 assertEquals((byte) 255, decoded[i + 3]);
             }
+        }
+    }
+
+    @Nested
+    @DisplayName("pixels held in memory")
+    class FromMemory {
+        private static MemorySegment nativeCopy(RgbaPicture picture) {
+            var pixels = RasterTesting.tight(picture);
+            var memory = Arena.ofAuto().allocate(pixels.length);
+            MemorySegment.copy(pixels, 0, memory, ValueLayout.JAVA_BYTE, 0, pixels.length);
+            return memory;
+        }
+
+        private static RgbaPicture gray(int width, int height, boolean keyed) {
+            var picture = photo(width, height, keyed);
+            var pixels = picture.pixels();
+            for (var i = 0; i < pixels.length; i += 4) {
+                // Levels of 17 fit 4 bits; the keyed picture has one transparent color no opaque pixel has
+                pixels[i] = pixels[i + 1] = pixels[i + 2] = (byte) (pixels[i] & 0xF0 | pixels[i] >>> 4 & 0x0F);
+                if (keyed) {
+                    var transparent = i % 12 == 0;
+                    pixels[i + 3] = (byte) (transparent ? 0 : 255);
+                    if (transparent) {
+                        pixels[i] = pixels[i + 1] = pixels[i + 2] = 0x11;
+                    } else if (pixels[i] == 0x11) {
+                        pixels[i] = pixels[i + 1] = pixels[i + 2] = 0x22;
+                    }
+                }
+            }
+            return picture;
+        }
+
+        static Stream<Arguments> pictures() {
+            return Stream.of(
+                    Arguments.of("truecolor", photo(37, 23, false)),
+                    Arguments.of("truecolor with alpha", photo(37, 23, true)),
+                    Arguments.of("alpha declared, every pixel opaque", RgbaPicture.of(37, 23, 148,
+                            photo(37, 23, false).pixels(), true)),
+                    Arguments.of("alpha samples not declared", RgbaPicture.of(37, 23, 148,
+                            photo(37, 23, true).pixels(), false)),
+                    Arguments.of("palette of 1 bit", indexed(37, 23, 2, false)),
+                    Arguments.of("palette of 4 bits", indexed(37, 23, 16, false)),
+                    Arguments.of("translucent palette", indexed(37, 23, 200, true)),
+                    Arguments.of("gray", gray(37, 23, false)),
+                    Arguments.of("gray with a transparency key", gray(37, 23, true)),
+                    // More than one band of filtered scanlines, read by the worker threads
+                    Arguments.of("truecolor with alpha over several bands", photo(1024, 320, true)));
+        }
+
+        @ParameterizedTest(name = "{0}")
+        @MethodSource("pictures")
+        @DisplayName("writes the datastream of the picture of the same pixels, progressive or not")
+        void sameDatastream(String what, RgbaPicture picture) {
+            var memory = nativeCopy(picture);
+            var interlaced = PngEncoderOptions.builder().interlaced(true).build();
+            for (var options : List.of(PngEncoderOptions.defaults(), interlaced)) {
+                var encoded = PngEncoder.encode(memory, picture.width(), picture.height(), picture.hasAlpha(), options);
+                assertArrayEquals(PngEncoder.encode(picture, options), encoded, what);
+            }
+        }
+
+        @Test
+        @DisplayName("writes to a sink the datastream it returns")
+        void sink() {
+            var picture = photo(64, 48, true);
+            var memory = nativeCopy(picture);
+            var sink = com.github.auties00.smalt.io.MediaSink.memory();
+            var options = PngEncoderOptions.defaults();
+            PngEncoder.encode(memory, 64, 48, true, options, sink);
+            assertArrayEquals(PngEncoder.encode(memory, 64, 48, true, options), sink.toByteArray());
+        }
+
+        @Test
+        @DisplayName("refuses memory confined to one thread, shorter than the pixels, or sides that are not positive")
+        void refuses() {
+            try (var arena = Arena.ofConfined()) {
+                var confined = arena.allocate(16);
+                assertThrows(IllegalArgumentException.class,
+                        () -> PngEncoder.encode(confined, 2, 2, true, PngEncoderOptions.defaults()));
+            }
+            var shared = Arena.ofAuto().allocate(15);
+            assertThrows(IllegalArgumentException.class,
+                    () -> PngEncoder.encode(shared, 2, 2, true, PngEncoderOptions.defaults()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> PngEncoder.encode(shared, 0, 2, true, PngEncoderOptions.defaults()));
         }
     }
 

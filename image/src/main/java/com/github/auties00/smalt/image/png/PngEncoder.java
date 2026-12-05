@@ -10,12 +10,15 @@ import com.github.auties00.smalt.image.YuvPicture;
 import com.github.auties00.smalt.image.internal.zlib.ZlibDeflater;
 import com.github.auties00.smalt.image.ops.ImageOps;
 import com.github.auties00.smalt.internal.io.ByteArrays;
+import com.github.auties00.smalt.internal.io.SharedSegments;
 import com.github.auties00.smalt.internal.limits.Guards;
 import com.github.auties00.smalt.internal.task.ParallelBands;
 import com.github.auties00.smalt.io.MediaSink;
 
+import java.lang.foreign.MemorySegment;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.zip.Adler32;
 
 /**
@@ -151,18 +154,89 @@ public final class PngEncoder {
     public static byte[] encode(Picture picture, PngEncoderOptions options) {
         Objects.requireNonNull(picture, "picture");
         Objects.requireNonNull(options, "options");
+        var profile = options.colorProfile().orElse(null);
+        return datastream(() -> switch (picture) {
+            case RgbaPicture rgba -> PngLayout.of(rgba, profile);
+            case Rgba16Picture wide -> PngLayout.of(wide, profile);
+            case ChannelPicture channels when channels.bitDepth() > 8 ->
+                    PngLayout.of(ImageOps.toRgba16(channels), profile);
+            case Yuv16Picture yuv when yuv.bitDepth() > 8 -> PngLayout.of(ImageOps.toRgba16(yuv), profile);
+            default -> PngLayout.of(ImageOps.toRgba(picture), profile);
+        }, picture.width(), picture.height(), options);
+    }
+
+    /**
+     * Encodes 8-bit RGBA pixels held in memory as a PNG datastream.
+     *
+     * <p>The pixels are packed RGBA, row after row, {@code 4 * width} bytes per row, and the datastream is the one
+     * {@link #encode(Picture, PngEncoderOptions)} returns for an {@link RgbaPicture} of the same pixels.
+     *
+     * @param pixels the pixels, at least {@code 4 * width * height} bytes that every thread may access; read only
+     * before the call returns, and not kept
+     * @param width the image width in pixels, positive
+     * @param height the image height in pixels, positive
+     * @param hasAlpha whether the A samples are read; otherwise they are ignored and every pixel is opaque
+     * @param options the format and compression settings
+     * @return the complete PNG datastream
+     * @throws IllegalArgumentException if a side is not positive, the memory is shorter than four bytes per pixel or
+     * confined to one thread, or the options hold a gray ICC profile and the red, green and blue samples are not all
+     * equal
+     * @throws IllegalStateException if the memory's arena is closed
+     * @throws MediaException.LimitExceeded if encoding runs out of memory, or the datastream would exceed the largest
+     * Java array
+     */
+    public static byte[] encode(MemorySegment pixels, int width, int height, boolean hasAlpha,
+                                PngEncoderOptions options) {
+        Objects.requireNonNull(options, "options");
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("image of " + width + "x" + height + " pixels");
+        }
+        SharedSegments.requireSharedPixels(pixels, width, height);
+        var profile = options.colorProfile().orElse(null);
+        return datastream(() -> PngLayout.of(pixels, 4L * width, width, height, hasAlpha, profile), width, height,
+                options);
+    }
+
+    /**
+     * Encodes 8-bit RGBA pixels held in memory as a PNG datastream and writes it to a sink.
+     *
+     * <p>The pixels are read as {@link #encode(MemorySegment, int, int, boolean, PngEncoderOptions)} reads them, and
+     * the bytes written are those it returns.
+     *
+     * @param pixels the pixels, at least {@code 4 * width * height} bytes that every thread may access; read only
+     * before the call returns, and not kept
+     * @param width the image width in pixels, positive
+     * @param height the image height in pixels, positive
+     * @param hasAlpha whether the A samples are read; otherwise they are ignored and every pixel is opaque
+     * @param options the format and compression settings
+     * @param sink the output, written from its position and not closed
+     * @throws IllegalArgumentException if a side is not positive, the memory is shorter than four bytes per pixel or
+     * confined to one thread, or the options hold a gray ICC profile and the red, green and blue samples are not all
+     * equal
+     * @throws IllegalStateException if the memory's arena is closed
+     * @throws MediaException.LimitExceeded if encoding runs out of memory, or the datastream would exceed the largest
+     * Java array
+     * @throws MediaException.Io if writing the sink fails
+     */
+    public static void encode(MemorySegment pixels, int width, int height, boolean hasAlpha,
+                              PngEncoderOptions options, MediaSink sink) {
+        Objects.requireNonNull(sink, "sink");
+        sink.write(encode(pixels, width, height, hasAlpha, options));
+    }
+
+    /**
+     * Chooses the format of a picture and encodes it, under the encoder's guard and on the shared threads.
+     *
+     * @param layout chooses the format and holds the picture
+     * @param width the picture width
+     * @param height the picture height
+     * @param options the encoder options
+     * @return the complete PNG datastream
+     */
+    private static byte[] datastream(Supplier<PngLayout> layout, int width, int height, PngEncoderOptions options) {
         return Guards.encoding("PNG image", () -> {
             try (var _ = ParallelBands.operation()) {
-                var profile = options.colorProfile().orElse(null);
-                var layout = switch (picture) {
-                    case RgbaPicture rgba -> PngLayout.of(rgba, profile);
-                    case Rgba16Picture wide -> PngLayout.of(wide, profile);
-                    case ChannelPicture channels when channels.bitDepth() > 8 ->
-                            PngLayout.of(ImageOps.toRgba16(channels), profile);
-                    case Yuv16Picture yuv when yuv.bitDepth() > 8 -> PngLayout.of(ImageOps.toRgba16(yuv), profile);
-                    default -> PngLayout.of(ImageOps.toRgba(picture), profile);
-                };
-                return encode(layout, picture.width(), picture.height(), options);
+                return encode(layout.get(), width, height, options);
             }
         });
     }
@@ -484,6 +558,21 @@ public final class PngEncoder {
         private final RgbaPicture direct;
 
         /**
+         * The 8-bit pixels in memory whose rows are the scanlines, or {@code null}.
+         */
+        private final MemorySegment memory;
+
+        /**
+         * The bytes from one row of {@link #memory} to the next.
+         */
+        private final long memoryStride;
+
+        /**
+         * The all-zero prior scanline of the first row, as a segment.
+         */
+        private final MemorySegment zeroMemory;
+
+        /**
          * Whether each filter type is tried and the cheapest kept.
          */
         private final boolean adaptive;
@@ -523,21 +612,24 @@ public final class PngEncoder {
          *
          * @param layout the format and the picture, owned by the filter
          * @param scan the order of the scanlines
-         * @param picture the 8-bit picture whose rows are the scanlines, or {@code null}
+         * @param rows whether the scanlines are the rows of the 8-bit pixels, read in place
          * @param adaptive whether each filter type is tried
          * @param fixedType the filter type when not adaptive
          */
-        private RowFilter(PngLayout layout, Scan scan, RgbaPicture picture, boolean adaptive, int fixedType) {
+        private RowFilter(PngLayout layout, Scan scan, boolean rows, boolean adaptive, int fixedType) {
             this.layout = layout;
             this.scan = scan;
-            this.direct = picture;
+            this.direct = rows ? layout.directPicture() : null;
+            this.memory = rows && direct == null ? layout.directPixels() : null;
+            this.memoryStride = layout.directStride();
             this.adaptive = adaptive;
             this.fixedType = fixedType;
             this.distance = layout.distance();
             this.candidates = new byte[adaptive ? PngFilters.TYPES : 1][scan.maxRowBytes + 1];
             this.zero = new byte[scan.maxRowBytes];
-            this.current = direct != null ? null : new byte[scan.maxRowBytes];
-            this.previous = direct != null ? null : new byte[scan.maxRowBytes];
+            this.zeroMemory = MemorySegment.ofArray(zero);
+            this.current = rows ? null : new byte[scan.maxRowBytes];
+            this.previous = rows ? null : new byte[scan.maxRowBytes];
         }
 
         /**
@@ -560,7 +652,7 @@ public final class PngEncoder {
          */
         private void start(int k) {
             var p = scan.pass(k);
-            if (direct == null && k > scan.first[p]) {
+            if (previous != null && k > scan.first[p]) {
                 pack(p, k - 1, previous);
             }
         }
@@ -575,6 +667,17 @@ public final class PngEncoder {
             var p = scan.pass(k);
             var top = k == scan.first[p];
             var rowBytes = scan.strides[p] - 1;
+            if (memory != null) {
+                var rowOffset = k * memoryStride;
+                var prior = top ? zeroMemory : memory;
+                var priorOffset = top ? 0 : rowOffset - memoryStride;
+                if (adaptive) {
+                    return PngFilters.filterAdaptive(memory, rowOffset, prior, priorOffset, rowBytes, distance,
+                            candidates);
+                }
+                PngFilters.filter(fixedType, memory, rowOffset, prior, priorOffset, rowBytes, distance, candidates[0]);
+                return candidates[0];
+            }
             byte[] row;
             int rowOffset;
             byte[] prior;
@@ -627,8 +730,8 @@ public final class PngEncoder {
      */
     private static Band encodeBand(PngLayout layout, Scan scan, boolean adaptive, int fixedType, int from, int to,
                                    int level, boolean filtered) {
-        var picture = layout.direct() && scan.passes == 1 && scan.dx[0] == 1 ? layout.directPicture() : null;
-        var filter = new RowFilter(layout, scan, picture, adaptive, fixedType);
+        var rows = layout.direct() && scan.passes == 1 && scan.dx[0] == 1;
+        var filter = new RowFilter(layout, scan, rows, adaptive, fixedType);
         var back = from;
         var collected = 0L;
         while (back > 0 && collected < WINDOW) {

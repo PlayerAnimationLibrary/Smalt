@@ -96,6 +96,13 @@
     public static com.github.auties00.smalt.image.DecodedPixels decodeInto(com.github.auties00.smalt.io.MediaSource,
         com.github.auties00.smalt.image.ImageDecoderOptions, com.github.auties00.smalt.image.PixelTarget);
 }
+-keep class com.github.auties00.smalt.image.png.PngEncoder {
+    public static void encode(java.lang.foreign.MemorySegment, int, int, boolean,
+        com.github.auties00.smalt.image.png.PngEncoderOptions, com.github.auties00.smalt.io.MediaSink);
+}
+-keep class com.github.auties00.smalt.image.png.PngEncoderOptions {
+    public static com.github.auties00.smalt.image.png.PngEncoderOptions defaults();
+}
 
 # what only the tests of PlayerAnimationLibrary call
 -keep class com.github.auties00.smalt.io.StreamSourceOptions {

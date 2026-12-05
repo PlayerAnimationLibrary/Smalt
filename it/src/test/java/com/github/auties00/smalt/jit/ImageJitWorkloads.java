@@ -168,6 +168,25 @@ final class ImageJitWorkloads {
     }
 
     /**
+     * Encodes a 256x256 sticker with alpha and an opaque 256x256 picture as PNG from direct buffers.
+     */
+    static JitWorkload.Workload pngEncodeFromMemory(int count) {
+        var pictures = List.of(rgba(JitWorkload.synthesize(256, 256, 1).getFirst(), true),
+                rgba(JitWorkload.synthesize(256, 256, 1).getFirst(), false));
+        var memory = pictures.stream().map(picture -> MemorySegment.ofBuffer(ByteBuffer.allocateDirect(
+                picture.pixels().length).put(picture.pixels()).flip())).toList();
+        return JitWorkload.named("pngencmem", () -> {
+            for (var i = 0; i < count; i++) {
+                for (var p = 0; p < pictures.size(); p++) {
+                    sink += PngEncoder.encode(memory.get(p), 256, 256, pictures.get(p).hasAlpha(),
+                            PngEncoderOptions.defaults()).length;
+                }
+            }
+            return 2 * count;
+        });
+    }
+
+    /**
      * Writes an 8-bit RGB (or RGBA, when the picture has alpha) PNG whose rows cycle through the
      * filter types {@code 1 2 3 4 4 3 3 0 4 2 1 4}: Sub and Up rows, Average and Paeth rows both
      * alone and in pairs, and an unfiltered row.
